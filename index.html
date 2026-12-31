@@ -9,6 +9,9 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
+  <!-- Google Identity Services + Drive API -->
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+  <script src="https://apis.google.com/js/api.js" async defer></script>
 
   <script>
     tailwind.config = {
@@ -145,6 +148,9 @@
         </button>
         <button data-tab="payroll" onclick="switchTab('payroll')" class="nav-btn w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all">
           <i class="fa-solid fa-file-invoice-dollar w-5 text-center"></i><span>Bảng lương & Phiếu</span>
+        </button>
+        <button data-tab="history" onclick="switchTab('history')" class="nav-btn w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all">
+          <i class="fa-solid fa-clock-rotate-left w-5 text-center"></i><span>Lịch sử & Backup</span>
         </button>
       </nav>
 
@@ -431,6 +437,51 @@
             </div>
           </div>
 
+          <!-- Google Drive Sync panel -->
+          <div class="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+            <div class="px-5 py-4 border-b border-slate-100 flex items-center justify-between gap-2">
+              <div>
+                <h3 class="font-bold text-slate-800 flex items-center gap-2">
+                  <i class="fa-brands fa-google-drive text-sky-600"></i> Đồng bộ Google Drive
+                </h3>
+                <p class="text-xs text-slate-500 mt-0.5">Lưu file mã hóa lên Drive của bạn. Dữ liệu vẫn được bảo vệ bằng mật khẩu.</p>
+              </div>
+              <span id="gdrive-status" class="text-[10px] px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 border border-slate-200 font-semibold">Chưa kết nối</span>
+            </div>
+            <div class="p-5 space-y-4">
+              <div class="rounded-xl bg-amber-50 border border-amber-200 p-3 text-xs text-amber-900">
+                <strong>Hướng dẫn nhanh:</strong> Tạo OAuth Client ID (Web) trong Google Cloud Console, bật Drive API, thêm origin (localhost hoặc domain host). Dán Client ID vào ô bên dưới rồi bấm Kết nối.
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1.5">Google Client ID (OAuth 2.0)</label>
+                <input type="text" id="gdrive-client-id" placeholder="xxxxxx.apps.googleusercontent.com"
+                  class="w-full px-3.5 py-2 border border-slate-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-brand-500 font-mono text-xs"
+                  onchange="saveGDriveClientId()" />
+              </div>
+              <div class="flex flex-wrap gap-2">
+                <button id="gdrive-connect-btn" onclick="connectGoogleDrive()" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold">
+                  <i class="fa-brands fa-google"></i> Kết nối Google Drive
+                </button>
+                <button id="gdrive-disconnect-btn" onclick="disconnectGoogleDrive()" class="hidden inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-700 text-xs font-semibold">
+                  Ngắt kết nối
+                </button>
+                <button id="gdrive-upload-btn" onclick="syncToGoogleDrive()" disabled class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed">
+                  <i class="fa-solid fa-cloud-arrow-up"></i> Đẩy lên Drive
+                </button>
+                <button id="gdrive-download-btn" onclick="syncFromGoogleDrive()" disabled class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed">
+                  <i class="fa-solid fa-cloud-arrow-down"></i> Tải từ Drive
+                </button>
+              </div>
+              <div class="flex items-center gap-3">
+                <label class="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                  <input type="checkbox" id="gdrive-auto-sync" onchange="toggleAutoSync()" class="rounded border-slate-300 text-brand-600 focus:ring-brand-500" />
+                  Tự động đẩy lên Drive sau mỗi lần lưu
+                </label>
+              </div>
+              <p id="gdrive-info" class="text-xs text-slate-500"></p>
+            </div>
+          </div>
+
           <!-- Audit log panel -->
           <div class="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
             <div class="px-5 py-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -708,6 +759,7 @@
         const raw=await encryptSnapshot(snapshot);
         localStorage.setItem(VAULT_KEY,raw);
         saveError=false;
+        if (typeof maybeAutoSyncToDrive === 'function') maybeAutoSyncToDrive();
       }).catch(e=>{saveError=true;console.error('Vault save failed',e);showToast('LƯU THẤT BẠI: kiểm tra dung lượng bộ nhớ!','error');throw e;});
     }
     async function flushVault() { await saveQueue; if (saveError) throw Error('Lưu thất bại'); }
@@ -1649,8 +1701,289 @@ function loadState() { /* Được giải mã trong unlockVault, không đọc d
       downloadCSV(`Bang_Cham_Cong_3P_${currentMonth}.csv`, rows);
     }
 
+    // =================== GOOGLE DRIVE SYNC ===================
+    const GDRIVE_CLIENT_ID_KEY = 'hrpay_3p_gdrive_client_id';
+    const GDRIVE_FILE_ID_KEY   = 'hrpay_3p_gdrive_file_id';
+    const GDRIVE_AUTO_SYNC_KEY = 'hrpay_3p_gdrive_auto_sync';
+    const DRIVE_FILE_NAME      = '3P_HRPay_Vault_encrypted.json';
+    const DRIVE_SCOPE          = 'https://www.googleapis.com/auth/drive.file';
+
+    let tokenClient = null;
+    let accessToken = null;
+    let driveFileId = localStorage.getItem(GDRIVE_FILE_ID_KEY) || null;
+    let gdriveConnected = false;
+    let autoSyncEnabled = localStorage.getItem(GDRIVE_AUTO_SYNC_KEY) === '1';
+
+    function saveGDriveClientId() {
+      const id = (document.getElementById('gdrive-client-id')?.value || '').trim();
+      if (id) localStorage.setItem(GDRIVE_CLIENT_ID_KEY, id);
+      else localStorage.removeItem(GDRIVE_CLIENT_ID_KEY);
+    }
+
+    function loadGDriveClientId() {
+      const el = document.getElementById('gdrive-client-id');
+      if (el) el.value = localStorage.getItem(GDRIVE_CLIENT_ID_KEY) || '';
+    }
+
+    function updateGDriveUI() {
+      const status = document.getElementById('gdrive-status');
+      const connectBtn = document.getElementById('gdrive-connect-btn');
+      const disconnectBtn = document.getElementById('gdrive-disconnect-btn');
+      const uploadBtn = document.getElementById('gdrive-upload-btn');
+      const downloadBtn = document.getElementById('gdrive-download-btn');
+      const info = document.getElementById('gdrive-info');
+      const autoChk = document.getElementById('gdrive-auto-sync');
+
+      if (autoChk) autoChk.checked = autoSyncEnabled;
+
+      if (gdriveConnected && accessToken) {
+        if (status) {
+          status.textContent = 'Đã kết nối';
+          status.className = 'text-[10px] px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold';
+        }
+        if (connectBtn) connectBtn.classList.add('hidden');
+        if (disconnectBtn) disconnectBtn.classList.remove('hidden');
+        if (uploadBtn) uploadBtn.disabled = false;
+        if (downloadBtn) downloadBtn.disabled = false;
+        if (info) info.textContent = driveFileId
+          ? `File trên Drive: ${DRIVE_FILE_NAME} (ID: ${driveFileId.slice(0,12)}…)`
+          : 'Đã đăng nhập. Chưa có file vault trên Drive — bấm “Đẩy lên Drive” để tạo.';
+      } else {
+        if (status) {
+          status.textContent = 'Chưa kết nối';
+          status.className = 'text-[10px] px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 border border-slate-200 font-semibold';
+        }
+        if (connectBtn) connectBtn.classList.remove('hidden');
+        if (disconnectBtn) disconnectBtn.classList.add('hidden');
+        if (uploadBtn) uploadBtn.disabled = true;
+        if (downloadBtn) downloadBtn.disabled = true;
+        if (info) info.textContent = '';
+      }
+    }
+
+    function toggleAutoSync() {
+      autoSyncEnabled = !!document.getElementById('gdrive-auto-sync')?.checked;
+      localStorage.setItem(GDRIVE_AUTO_SYNC_KEY, autoSyncEnabled ? '1' : '0');
+      showToast(autoSyncEnabled ? 'Đã bật tự động đồng bộ lên Drive.' : 'Đã tắt tự động đồng bộ.', 'info');
+    }
+
+    function initGoogleIdentity() {
+      const clientId = (document.getElementById('gdrive-client-id')?.value || localStorage.getItem(GDRIVE_CLIENT_ID_KEY) || '').trim();
+      if (!clientId) {
+        showToast('Vui lòng nhập Google Client ID trước.', 'error');
+        return false;
+      }
+      if (typeof google === 'undefined' || !google.accounts) {
+        showToast('Thư viện Google chưa tải xong. Thử lại sau vài giây.', 'error');
+        return false;
+      }
+      tokenClient = google.accounts.oauth2.initTokenClient({
+        client_id: clientId,
+        scope: DRIVE_SCOPE,
+        callback: (resp) => {
+          if (resp.error) {
+            showToast('Đăng nhập Google thất bại: ' + (resp.error_description || resp.error), 'error');
+            return;
+          }
+          accessToken = resp.access_token;
+          gdriveConnected = true;
+          updateGDriveUI();
+          findOrCreateDriveFile().then(() => {
+            showToast('Đã kết nối Google Drive!');
+            logAction('Kết nối Google Drive', 'Đăng nhập thành công', 'BACKUP');
+          }).catch(e => showToast('Lỗi tìm file: ' + e.message, 'error'));
+        }
+      });
+      return true;
+    }
+
+    function connectGoogleDrive() {
+      if (!initGoogleIdentity()) return;
+      // Request token (popup)
+      tokenClient.requestAccessToken({ prompt: accessToken ? '' : 'consent' });
+    }
+
+    function disconnectGoogleDrive() {
+      if (accessToken && typeof google !== 'undefined') {
+        try { google.accounts.oauth2.revoke(accessToken); } catch (e) {}
+      }
+      accessToken = null;
+      gdriveConnected = false;
+      updateGDriveUI();
+      showToast('Đã ngắt kết nối Google Drive.', 'info');
+    }
+
+    async function driveFetch(url, options = {}) {
+      if (!accessToken) throw new Error('Chưa đăng nhập Google');
+      const res = await fetch(url, {
+        ...options,
+        headers: {
+          ...(options.headers || {}),
+          'Authorization': 'Bearer ' + accessToken
+        }
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error?.message || res.statusText || 'Drive API error');
+      }
+      return res;
+    }
+
+    async function findOrCreateDriveFile() {
+      // Search for existing file by name
+      const q = encodeURIComponent(`name='${DRIVE_FILE_NAME}' and trashed=false`);
+      const listRes = await driveFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,modifiedTime)&spaces=drive`);
+      const list = await listRes.json();
+      if (list.files && list.files.length > 0) {
+        driveFileId = list.files[0].id;
+        localStorage.setItem(GDRIVE_FILE_ID_KEY, driveFileId);
+        updateGDriveUI();
+        return driveFileId;
+      }
+      // Create empty placeholder (will be overwritten on first upload)
+      const meta = { name: DRIVE_FILE_NAME, mimeType: 'application/json' };
+      const createRes = await driveFetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(meta)
+      });
+      const created = await createRes.json();
+      driveFileId = created.id;
+      localStorage.setItem(GDRIVE_FILE_ID_KEY, driveFileId);
+      updateGDriveUI();
+      return driveFileId;
+    }
+
+    async function uploadEncryptedToDrive(rawEncryptedString) {
+      if (!driveFileId) await findOrCreateDriveFile();
+      const boundary = '-------314159265358979323846';
+      const delimiter = '\r\n--' + boundary + '\r\n';
+      const closeDelim = '\r\n--' + boundary + '--';
+      const metadata = { name: DRIVE_FILE_NAME, mimeType: 'application/json' };
+      const body =
+        delimiter +
+        'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+        JSON.stringify(metadata) +
+        delimiter +
+        'Content-Type: application/json\r\n\r\n' +
+        rawEncryptedString +
+        closeDelim;
+
+      const res = await driveFetch(
+        `https://www.googleapis.com/upload/drive/v3/files/${driveFileId}?uploadType=multipart&fields=id,name,modifiedTime`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'multipart/related; boundary=' + boundary },
+          body: body
+        }
+      );
+      return await res.json();
+    }
+
+    async function downloadEncryptedFromDrive() {
+      if (!driveFileId) await findOrCreateDriveFile();
+      const res = await driveFetch(`https://www.googleapis.com/drive/v3/files/${driveFileId}?alt=media`);
+      return await res.text();
+    }
+
+    async function syncToGoogleDrive() {
+      if (!unlocked || !vaultKey) {
+        showToast('Cần mở khóa dữ liệu trước khi đẩy lên Drive.', 'error');
+        return;
+      }
+      if (!accessToken) {
+        showToast('Chưa kết nối Google Drive.', 'error');
+        return;
+      }
+      try {
+        showToast('Đang mã hóa và đẩy lên Drive…', 'info');
+        await flushVault();
+        const raw = localStorage.getItem(VAULT_KEY);
+        if (!raw) throw new Error('Chưa có dữ liệu mã hóa');
+        await uploadEncryptedToDrive(raw);
+        logAction('Đẩy lên Google Drive', DRIVE_FILE_NAME, 'BACKUP');
+        showToast('Đã đồng bộ lên Google Drive!');
+        updateGDriveUI();
+      } catch (e) {
+        console.error(e);
+        showToast('Lỗi đẩy lên Drive: ' + e.message, 'error');
+      }
+    }
+
+    async function syncFromGoogleDrive() {
+      if (!accessToken) {
+        showToast('Chưa kết nối Google Drive.', 'error');
+        return;
+      }
+      if (!unlocked || !vaultKey) {
+        showToast('Cần mở khóa dữ liệu trước (để dùng mật khẩu hiện tại giải mã file từ Drive).', 'error');
+        return;
+      }
+      try {
+        showToast('Đang tải từ Drive…', 'info');
+        const raw = await downloadEncryptedFromDrive();
+        const env = JSON.parse(raw);
+        if (!isEnvelope(env) || env.iterations !== ITERATIONS) throw new Error('File trên Drive không đúng định dạng vault');
+
+        let payload;
+        const sameSalt = vaultSalt && b64(vaultSalt) === env.salt;
+        if (sameSalt) {
+          // Dùng key hiện tại
+          const iv = unb64(env.iv);
+          const bytes = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, vaultKey, unb64(env.data));
+          payload = JSON.parse(decoder.decode(bytes));
+        } else {
+          // Salt khác → hỏi mật khẩu của file trên Drive
+          const pass = prompt('Mật khẩu của file trên Drive khác với mật khẩu hiện tại.\nNhập mật khẩu dùng để mã hóa file trên Drive:');
+          if (!pass) return;
+          payload = await decryptEnvelope(env, pass);
+          // Cập nhật salt + key cho phiên hiện tại
+          vaultSalt = unb64(env.salt);
+          vaultKey = await deriveKey(pass, vaultSalt);
+        }
+
+        if (!validPayload(payload)) throw new Error('Nội dung giải mã không hợp lệ');
+        if (!confirm('Thay thế toàn bộ dữ liệu hiện tại bằng bản từ Google Drive?')) return;
+
+        state = payload.state;
+        auditCache = payload.audit;
+        backupCache = payload.backups;
+        queueVaultSave();
+        await flushVault();
+        syncConfigInputs();
+        renderCurrentTab();
+        logAction('Tải từ Google Drive', 'Đã khôi phục dữ liệu từ Drive', 'BACKUP');
+        showToast('Đã tải và áp dụng dữ liệu từ Google Drive!');
+      } catch (e) {
+        console.error(e);
+        showToast('Lỗi tải từ Drive: ' + e.message, 'error');
+      }
+    }
+
+    // Hook auto-sync into vault save
+    function maybeAutoSyncToDrive() {
+      if (autoSyncEnabled && gdriveConnected && accessToken && unlocked) {
+        clearTimeout(window._gdriveAutoTimer);
+        window._gdriveAutoTimer = setTimeout(() => {
+          syncToGoogleDrive().catch(() => {});
+        }, 2500);
+      }
+    }
+
+    // Restore Client ID and update UI when history tab opens
+    const _origRenderCurrentTab = renderCurrentTab;
+    renderCurrentTab = function() {
+      _origRenderCurrentTab();
+      if (currentTab === 'history') {
+        loadGDriveClientId();
+        updateGDriveUI();
+      }
+    };
+
     window.addEventListener('DOMContentLoaded', () => {
       startVault();
+      loadGDriveClientId();
+      updateGDriveUI();
     });
   </script>
 </body>
