@@ -726,234 +726,313 @@
 
   <script>
     // Offline encrypted vault: PBKDF2-SHA256 + AES-256-GCM, unique salt and IV.
-    const VAULT_KEY='hrpay_3p_encrypted_v2', ITERATIONS=310000;
-    let vaultKey=null, vaultSalt=null, auditCache=[], backupCache=[], saveQueue=Promise.resolve(), saveError=false;
-    let lastActivity=Date.now(), unlocked=false;
-    const encoder=new TextEncoder(), decoder=new TextDecoder();
-    const b64=a=>{const bytes=new Uint8Array(a);let out='';for(let i=0;i<bytes.length;i+=8192)out+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(out);};
-    const unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
-    const rand=n=>crypto.getRandomValues(new Uint8Array(n));
-    async function deriveKey(password,salt) {
-      const material=await crypto.subtle.importKey('raw',encoder.encode(password),'PBKDF2',false,['deriveKey']);
-      return crypto.subtle.deriveKey({name:'PBKDF2',salt,iterations:ITERATIONS,hash:'SHA-256'},material,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+    const VAULT_KEY = 'hrpay_3p_encrypted_v2', ITERATIONS = 310000;
+    const STORAGE_KEY = 'hrpay_3p_cantho_v1';
+    const BACKUP_KEY = 'hrpay_3p_auto_backups_v1';
+    const AUDIT_KEY = 'hrpay_3p_audit_log_v1';
+    const AUTO_BACKUP_MAX = 7;
+    const AUDIT_MAX = 1000;
+
+    let vaultKey = null, vaultSalt = null, auditCache = [], backupCache = [];
+    let saveQueue = Promise.resolve(), saveError = false, saveTimer = null, isSaving = false;
+    let lastActivity = Date.now(), unlocked = false;
+    let lastSavedAt = null, lastSyncAt = null, saveStatusText = 'Chưa mở khóa', saveStatusTone = 'slate';
+
+    const encoder = new TextEncoder(), decoder = new TextDecoder();
+    const b64 = a => { const bytes = new Uint8Array(a); let out = ''; for (let i = 0; i < bytes.length; i += 8192) out += String.fromCharCode(...bytes.subarray(i, i + 8192)); return btoa(out); };
+    const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+    const rand = n => crypto.getRandomValues(new Uint8Array(n));
+
+    function getSaveStatusBadgeEl() {
+      let badge = document.getElementById('vault-save-status');
+      if (badge) return badge;
+      const headerRight = document.querySelector('header .flex.items-center.gap-2, header .flex.items-center.gap-3');
+      if (!headerRight) return null;
+      badge = document.createElement('span');
+      badge.id = 'vault-save-status';
+      badge.className = 'hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors';
+      headerRight.appendChild(badge);
+      return badge;
     }
-    function isEnvelope(v) { return v && v.version===2 && v.kdf==='PBKDF2-SHA256' && v.cipher==='AES-256-GCM' && typeof v.salt==='string' && typeof v.iv==='string' && typeof v.data==='string'; }
-    function validPayload(p) { return p && p.state && Array.isArray(p.state.employees) && p.state.settings && typeof p.state.settings==='object' && p.state.attendance && typeof p.state.attendance==='object' && !Array.isArray(p.state.attendance) && Array.isArray(p.audit) && Array.isArray(p.backups); }
-    async function decryptEnvelope(env,password) {
+
+    function setSaveStatus(text, tone = 'slate') {
+      saveStatusText = text;
+      saveStatusTone = tone;
+      const badge = getSaveStatusBadgeEl();
+      if (!badge) return;
+      const styles = {
+        slate:   { cls: 'bg-slate-100 text-slate-700 border-slate-200', dot: 'bg-slate-400 animate-none' },
+        saving:  { cls: 'bg-amber-50 text-amber-700 border-amber-200', dot: 'bg-amber-500 animate-pulse' },
+        ok:      { cls: 'bg-emerald-50 text-emerald-700 border-emerald-200', dot: 'bg-emerald-500 animate-none' },
+        sync:    { cls: 'bg-sky-50 text-sky-700 border-sky-200', dot: 'bg-sky-500 animate-none' },
+        error:   { cls: 'bg-rose-50 text-rose-700 border-rose-200', dot: 'bg-rose-500 animate-pulse' }
+      };
+      const st = styles[tone] || styles.slate;
+      badge.className = `hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium border transition-colors ${st.cls}`;
+      badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full ${st.dot}"></span><span>${escapeHtmlAudit(text)}</span>`;
+    }
+
+    function formatTimeShort(d) {
+      if (!d) return '';
+      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+    }
+
+    async function deriveKey(password, salt) {
+      const material = await crypto.subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, ['deriveKey']);
+      return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: ITERATIONS, hash: 'SHA-256' }, material, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    }
+    function isEnvelope(v) { return v && v.version === 2 && v.kdf === 'PBKDF2-SHA256' && v.cipher === 'AES-256-GCM' && typeof v.salt === 'string' && typeof v.iv === 'string' && typeof v.data === 'string'; }
+    function validPayload(p) { return p && p.state && Array.isArray(p.state.employees) && p.state.settings && typeof p.state.settings === 'object' && p.state.attendance && typeof p.state.attendance === 'object' && !Array.isArray(p.state.attendance) && Array.isArray(p.audit) && Array.isArray(p.backups); }
+    async function decryptEnvelope(env, password) {
       if (!isEnvelope(env)) throw Error('Định dạng không hợp lệ');
-      const salt=unb64(env.salt),iv=unb64(env.iv);
-      if (salt.length!==16 || iv.length!==12 || env.data.length>25000000) throw Error('Dữ liệu mã hóa không hợp lệ');
-      const key=await deriveKey(password,salt);
-      const bytes=await crypto.subtle.decrypt({name:'AES-GCM',iv},key,unb64(env.data));
+      const salt = unb64(env.salt), iv = unb64(env.iv);
+      if (salt.length !== 16 || iv.length !== 12 || env.data.length > 25000000) throw Error('Dữ liệu mã hóa không hợp lệ');
+      const key = await deriveKey(password, salt);
+      const bytes = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, unb64(env.data));
       return JSON.parse(decoder.decode(bytes));
     }
     async function encryptSnapshot(snapshot) {
-      const iv=rand(12);
-      const encrypted=await crypto.subtle.encrypt({name:'AES-GCM',iv},vaultKey,encoder.encode(JSON.stringify(snapshot)));
-      return JSON.stringify({version:2,kdf:'PBKDF2-SHA256',cipher:'AES-256-GCM',iterations:ITERATIONS,salt:b64(vaultSalt),iv:b64(iv),data:b64(encrypted)});
+      const iv = rand(12);
+      const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, vaultKey, encoder.encode(JSON.stringify(snapshot)));
+      return JSON.stringify({ version: 2, kdf: 'PBKDF2-SHA256', cipher: 'AES-256-GCM', iterations: ITERATIONS, salt: b64(vaultSalt), iv: b64(iv), data: b64(encrypted) });
     }
-    function queueVaultSave() {
-      if (!vaultKey || !unlocked) return;
-      const snapshot=JSON.parse(JSON.stringify({state,audit:auditCache,backups:backupCache}));
-      saveQueue=saveQueue.catch(()=>{}).then(async()=>{
-        const raw=await encryptSnapshot(snapshot);
-        localStorage.setItem(VAULT_KEY,raw);
-        saveError=false;
+
+    function enqueueSnapshotWrite() {
+      const snapshot = JSON.parse(JSON.stringify({ state, audit: auditCache, backups: backupCache }));
+      isSaving = true;
+      setSaveStatus('Đang lưu...', 'saving');
+      saveQueue = saveQueue.catch(() => {}).then(async () => {
+        const raw = await encryptSnapshot(snapshot);
+        localStorage.setItem(VAULT_KEY, raw);
+        saveError = false;
+        lastSavedAt = new Date();
+        isSaving = false;
+        setSaveStatus(`Đã lưu ${formatTimeShort(lastSavedAt)}`, 'ok');
         if (typeof maybeAutoSyncToDrive === 'function') maybeAutoSyncToDrive();
-      }).catch(e=>{saveError=true;console.error('Vault save failed',e);showToast('LƯU THẤT BẠI: kiểm tra dung lượng bộ nhớ!','error');throw e;});
+      }).catch(e => {
+        saveError = true;
+        isSaving = false;
+        console.error('Vault save failed', e);
+        setSaveStatus('Lỗi lưu bộ nhớ', 'error');
+        showToast('LƯU THẤT BẠI: kiểm tra dung lượng bộ nhớ!', 'error');
+        throw e;
+      });
+      return saveQueue;
     }
-    async function flushVault() { await saveQueue; if (saveError) throw Error('Lưu thất bại'); }
+
+    // Debounce 350ms để chấm công / gõ ghi chú liên tục không ghi lặp
+    function queueVaultSave(options = {}) {
+      if (!vaultKey || !unlocked) return Promise.resolve();
+      const immediate = !!options.immediate;
+      if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+      setSaveStatus('Chờ lưu...', 'saving');
+      if (immediate) return enqueueSnapshotWrite();
+      return new Promise((resolve, reject) => {
+        saveTimer = setTimeout(() => {
+          saveTimer = null;
+          enqueueSnapshotWrite().then(resolve, reject);
+        }, 350);
+      });
+    }
+
+    async function flushVault() {
+      if (saveTimer) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+        await enqueueSnapshotWrite();
+      }
+      await saveQueue;
+      if (saveError) throw Error('Lưu thất bại');
+    }
+
     function showVaultMode(setup) {
       document.body.classList.remove('unlocked');
-      document.getElementById('vault-description').textContent=setup ? 'Tạo mật khẩu ít nhất 12 ký tự để mã hóa dữ liệu hiện tại. Hãy lưu mật khẩu ở nơi an toàn.' : 'Nhập mật khẩu để giải mã dữ liệu lương trên thiết bị.';
-      document.getElementById('vault-confirm-wrap').hidden=!setup;
-      document.getElementById('vault-submit').textContent=setup?'Tạo khóa và mã hóa':'Mở khóa';
-      document.getElementById('vault-error').textContent='';
-      document.getElementById('vault-password').value='';document.getElementById('vault-confirm').value='';
+      document.getElementById('vault-description').textContent = setup ? 'Tạo mật khẩu ít nhất 12 ký tự để mã hóa dữ liệu hiện tại. Hãy lưu mật khẩu ở nơi an toàn.' : 'Nhập mật khẩu để giải mã dữ liệu lương trên thiết bị.';
+      document.getElementById('vault-confirm-wrap').hidden = !setup;
+      document.getElementById('vault-submit').textContent = setup ? 'Tạo khóa và mã hóa' : 'Mở khóa';
+      document.getElementById('vault-error').textContent = '';
+      document.getElementById('vault-password').value = '';
+      document.getElementById('vault-confirm').value = '';
       document.getElementById('vault-password').focus();
     }
+
     function loadLegacy() {
-      try {const p=JSON.parse(localStorage.getItem(STORAGE_KEY)||'null'); state=p && Array.isArray(p.employees)?p:generateDemoData();} catch(e){state=generateDemoData();}
-      try {const a=JSON.parse(localStorage.getItem(AUDIT_KEY)||'[]');auditCache=Array.isArray(a)?a:[];}catch(e){auditCache=[];}
-      try {const b=JSON.parse(localStorage.getItem(BACKUP_KEY)||'[]');backupCache=Array.isArray(b)?b:[];}catch(e){backupCache=[];}
+      try { const p = JSON.parse(localStorage.getItem(STORAGE_KEY) || 'null'); state = p && Array.isArray(p.employees) ? p : generateDemoData(); } catch (e) { state = generateDemoData(); }
+      try { const a = JSON.parse(localStorage.getItem(AUDIT_KEY) || '[]'); auditCache = Array.isArray(a) ? a : []; } catch (e) { auditCache = []; }
+      try { const b = JSON.parse(localStorage.getItem(BACKUP_KEY) || '[]'); backupCache = Array.isArray(b) ? b : []; } catch (e) { backupCache = []; }
     }
+
     async function submitVault(event) {
       event.preventDefault();
-      const btn=document.getElementById('vault-submit'),error=document.getElementById('vault-error');
-      const password=document.getElementById('vault-password').value;
-      const raw=localStorage.getItem(VAULT_KEY),setup=!raw;
-      if (password.length<12) {error.textContent='Mật khẩu cần ít nhất 12 ký tự.';return;}
-      if (setup && password!==document.getElementById('vault-confirm').value) {error.textContent='Hai mật khẩu không khớp.';return;}
-      btn.disabled=true;error.textContent='Đang xử lý mã hóa...';
+      const btn = document.getElementById('vault-submit'), error = document.getElementById('vault-error');
+      const password = document.getElementById('vault-password').value;
+      const raw = localStorage.getItem(VAULT_KEY), setup = !raw;
+      if (password.length < 12) { error.textContent = 'Mật khẩu cần ít nhất 12 ký tự.'; return; }
+      if (setup && password !== document.getElementById('vault-confirm').value) { error.textContent = 'Hai mật khẩu không khớp.'; return; }
+      btn.disabled = true; error.textContent = 'Đang xử lý mã hóa...';
       try {
         if (setup) {
-          loadLegacy();vaultSalt=rand(16);vaultKey=await deriveKey(password,vaultSalt);
+          loadLegacy(); vaultSalt = rand(16); vaultKey = await deriveKey(password, vaultSalt);
         } else {
-          const env=JSON.parse(raw);
-          if (!isEnvelope(env) || env.iterations!==ITERATIONS) throw Error('Phiên bản kho dữ liệu không được hỗ trợ');
-          const payload=await decryptEnvelope(env,password);
+          const env = JSON.parse(raw);
+          if (!isEnvelope(env) || env.iterations !== ITERATIONS) throw Error('Phiên bản kho dữ liệu không được hỗ trợ');
+          const payload = await decryptEnvelope(env, password);
           if (!validPayload(payload)) throw Error('Dữ liệu giải mã không hợp lệ');
-          vaultSalt=unb64(env.salt);vaultKey=await deriveKey(password,vaultSalt);
-          state=payload.state;auditCache=payload.audit;backupCache=payload.backups;
+          vaultSalt = unb64(env.salt); vaultKey = await deriveKey(password, vaultSalt);
+          state = payload.state; auditCache = payload.audit; backupCache = Array.isArray(payload.backups) ? payload.backups : [];
         }
-        unlocked=true;
-        if (setup) {queueVaultSave();await flushVault();
-          localStorage.removeItem(STORAGE_KEY);localStorage.removeItem(AUDIT_KEY);localStorage.removeItem(BACKUP_KEY);
+        unlocked = true;
+        if (setup) {
+          await queueVaultSave({ immediate: true });
+          localStorage.removeItem(STORAGE_KEY); localStorage.removeItem(AUDIT_KEY); localStorage.removeItem(BACKUP_KEY);
+        } else {
+          lastSavedAt = new Date();
+          setSaveStatus(`Đã mở khóa • Lưu ${formatTimeShort(lastSavedAt)}`, 'ok');
         }
         document.body.classList.add('unlocked');
-        syncConfigInputs();document.getElementById('global-month').value=currentMonth;
-        document.getElementById('att-date').value=getTodayDateString();
-        runAutoBackupIfNeeded();switchTab('dashboard');lastActivity=Date.now();
-        document.getElementById('vault-password').value='';document.getElementById('vault-confirm').value='';
-      } catch(e) {unlocked=false;vaultKey=null;error.textContent='Không mở được dữ liệu. Kiểm tra mật khẩu, file và trình duyệt. '+e.message;}
-      finally {btn.disabled=false;}
+        syncConfigInputs(); document.getElementById('global-month').value = currentMonth;
+        document.getElementById('att-date').value = getTodayDateString();
+        runAutoBackupIfNeeded(); switchTab('dashboard'); lastActivity = Date.now();
+        document.getElementById('vault-password').value = ''; document.getElementById('vault-confirm').value = '';
+      } catch (e) { unlocked = false; vaultKey = null; error.textContent = 'Không mở được dữ liệu. Kiểm tra mật khẩu, file và trình duyệt. ' + e.message; }
+      finally { btn.disabled = false; }
     }
+
     async function lockVault() {
       if (!unlocked) return;
-      try {await flushVault();}catch(e){showToast('Chưa lưu được. Không thể khóa an toàn.','error');return;}
-      unlocked=false;vaultKey=null;vaultSalt=null;
-      state={settings:{standardDays:26,otRate:1.5},employees:[],attendance:{}};
-      auditCache=[];backupCache=[];showVaultMode(false);
+      try { await flushVault(); } catch (e) { showToast('Chưa lưu được. Không thể khóa an toàn.', 'error'); return; }
+      unlocked = false; vaultKey = null; vaultSalt = null;
+      state = { settings: { standardDays: 26, otRate: 1.5 }, employees: [], attendance: {} };
+      auditCache = []; backupCache = [];
+      setSaveStatus('Đã khóa', 'slate');
+      showVaultMode(false);
     }
+
     function startVault() {
-      document.getElementById('vault-form').addEventListener('submit',submitVault);
+      document.getElementById('vault-form').addEventListener('submit', submitVault);
+      setSaveStatus('Chờ mở khóa', 'slate');
       if (!crypto?.subtle || !window.isSecureContext) {
-        document.getElementById('vault-submit').disabled=true;
-        document.getElementById('vault-error').textContent='Trình duyệt không hỗ trợ mã hóa trong ngữ cảnh này. Hãy mở bằng HTTPS hoặc môi trường tin cậy có Web Crypto.';
+        document.getElementById('vault-submit').disabled = true;
+        document.getElementById('vault-error').textContent = 'Trình duyệt không hỗ trợ mã hóa trong ngữ cảnh này. Hãy mở bằng HTTPS hoặc môi trường tin cậy có Web Crypto.';
         return;
       }
       showVaultMode(!localStorage.getItem(VAULT_KEY));
-      ['pointerdown','keydown','touchstart'].forEach(type=>document.addEventListener(type,()=>{if(unlocked)lastActivity=Date.now();},{passive:true}));
-      setInterval(()=>{if(unlocked && Date.now()-lastActivity>10*60*1000) lockVault();},30000);
+      ['pointerdown', 'keydown', 'touchstart'].forEach(type => document.addEventListener(type, () => { if (unlocked) lastActivity = Date.now(); }, { passive: true }));
+      setInterval(() => { if (unlocked && Date.now() - lastActivity > 10 * 60 * 1000) lockVault(); }, 30000);
+      window.addEventListener('beforeunload', () => {
+        if (unlocked && (saveTimer || isSaving)) {
+          setSaveStatus('Đang lưu...', 'saving');
+        }
+      });
     }
-    const STORAGE_KEY = 'hrpay_3p_cantho_v1';
-    // =================== BACKUP & AUDIT LOG ===================
-    const BACKUP_KEY     = 'hrpay_3p_auto_backups_v1';
-    const AUDIT_KEY      = 'hrpay_3p_audit_log_v1';
-    const AUTO_BACKUP_MAX = 7;      // Giữ 7 bản auto-backup gần nhất
-    const AUDIT_MAX       = 1000;   // Giữ 1000 entry audit gần nhất
 
-    // ----- Audit Log -----
-function logAction(action, detail = '', category = '') {
-      auditCache.push({ts:new Date().toISOString(), action, detail, category});
-      if (auditCache.length > AUDIT_MAX) auditCache.splice(0,auditCache.length-AUDIT_MAX);
+    // =================== AUTO-BACKUP HELPERS (ĐÃ VÁ) ===================
+    function getAutoBackups() {
+      return Array.isArray(backupCache) ? backupCache : [];
+    }
+    function saveAutoBackups(list) {
+      backupCache = Array.isArray(list) ? list.slice(-AUTO_BACKUP_MAX) : [];
+      queueVaultSave({ immediate: true });
+    }
+
+    // =================== AUDIT LOG ===================
+    function logAction(action, detail = '', category = '') {
+      auditCache.push({ ts: new Date().toISOString(), action, detail, category });
+      if (auditCache.length > AUDIT_MAX) auditCache.splice(0, auditCache.length - AUDIT_MAX);
       saveState();
       if (currentTab === 'history') renderAuditLog();
     }
-function loadAuditLog() { return auditCache.slice(); }
-function clearAuditLog() {
-      auditCache=[]; saveState(); renderAuditLog(); showToast('Đã xóa lịch sử.', 'info');
+    function loadAuditLog() { return auditCache.slice(); }
+    function clearAuditLog() {
+      auditCache = []; saveState({ immediate: true }); renderAuditLog(); showToast('Đã xóa lịch sử.', 'info');
     }
     function formatDateTimeVN(iso) {
       try {
         const d = new Date(iso);
-        return `${String(d.getDate()).padStart(2,'0')}/${String(d.getMonth()+1).padStart(2,'0')}/${d.getFullYear()} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}:${String(d.getSeconds()).padStart(2,'0')}`;
+        return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
       } catch (e) { return iso; }
     }
-
+    function escapeHtmlAudit(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
     function renderAuditLog() {
       const tbody = document.getElementById('audit-log-tbody');
       if (!tbody) return;
       const filter = document.getElementById('audit-filter')?.value || '';
       let logs = loadAuditLog();
       if (filter) logs = logs.filter(l => l.category === filter);
-      // Hiển thị mới nhất trước
       logs = logs.slice().reverse().slice(0, 200);
-
       if (logs.length === 0) {
         tbody.innerHTML = `<tr><td colspan="4" class="px-4 py-8 text-center text-slate-400">Chưa có hoạt động nào.</td></tr>`;
         return;
       }
-
       const catColors = {
-        EMPLOYEE:   'bg-blue-50 text-blue-700 border-blue-200',
+        EMPLOYEE: 'bg-blue-50 text-blue-700 border-blue-200',
         ATTENDANCE: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-        SETTINGS:   'bg-purple-50 text-purple-700 border-purple-200',
-        BACKUP:     'bg-amber-50 text-amber-700 border-amber-200',
-        DATA:       'bg-rose-50 text-rose-700 border-rose-200'
+        SETTINGS: 'bg-purple-50 text-purple-700 border-purple-200',
+        BACKUP: 'bg-amber-50 text-amber-700 border-amber-200',
+        DATA: 'bg-rose-50 text-rose-700 border-rose-200'
       };
-      const catLabels = {
-        EMPLOYEE:   'Nhân viên',
-        ATTENDANCE: 'Chấm công',
-        SETTINGS:   'Cấu hình',
-        BACKUP:     'Backup',
-        DATA:       'Dữ liệu'
-      };
-
+      const catLabels = { EMPLOYEE: 'Nhân viên', ATTENDANCE: 'Chấm công', SETTINGS: 'Cấu hình', BACKUP: 'Backup', DATA: 'Dữ liệu' };
       tbody.innerHTML = logs.map(l => {
         const cat = l.category || 'DATA';
-        const catCls = catColors[cat] || 'bg-slate-100 text-slate-600 border-slate-200';
-        const catLbl = catLabels[cat] || cat;
-        return `
-          <tr class="hover:bg-slate-50/70">
-            <td class="px-4 py-2.5 whitespace-nowrap text-slate-500 font-mono text-[11px]">${formatDateTimeVN(l.ts)}</td>
-            <td class="px-4 py-2.5 whitespace-nowrap">
-              <span class="inline-flex px-2 py-0.5 rounded-md border text-[10px] font-bold ${catCls}">${catLbl}</span>
-            </td>
-            <td class="px-4 py-2.5 font-semibold text-slate-700">${escapeHtmlAudit(l.action)}</td>
-            <td class="px-4 py-2.5 text-slate-600">${escapeHtmlAudit(l.detail)}</td>
-          </tr>`;
+        return `<tr class="hover:bg-slate-50/70">
+          <td class="px-4 py-2.5 whitespace-nowrap text-slate-500 font-mono text-[11px]">${formatDateTimeVN(l.ts)}</td>
+          <td class="px-4 py-2.5 whitespace-nowrap"><span class="inline-flex px-2 py-0.5 rounded-md border text-[10px] font-bold ${catColors[cat] || 'bg-slate-100 text-slate-600 border-slate-200'}">${catLabels[cat] || cat}</span></td>
+          <td class="px-4 py-2.5 font-semibold text-slate-700">${escapeHtmlAudit(l.action)}</td>
+          <td class="px-4 py-2.5 text-slate-600">${escapeHtmlAudit(l.detail)}</td>
+        </tr>`;
       }).join('');
     }
 
-    function escapeHtmlAudit(s) {
-      return String(s ?? '').replace(/[&<>"']/g, c => ({
-        '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'
-      }[c]));
-    }
-
-    // ----- Backup / Restore -----
-function exportBackup() {
+    // =================== BACKUP / RESTORE ===================
+    function exportBackup() {
       if (!vaultKey) return;
       flushVault().then(() => {
-        const raw=localStorage.getItem(VAULT_KEY);
+        const raw = localStorage.getItem(VAULT_KEY);
         if (!raw) throw Error('Chưa lưu được dữ liệu');
-        const blob=new Blob([raw],{type:'application/json'});
-        const url=URL.createObjectURL(blob), a=document.createElement('a');
-        a.href=url; a.download='3P_ma_hoa_'+getTodayDateString()+'.json'; a.click();
-        setTimeout(()=>URL.revokeObjectURL(url),1000);
-        logAction('Xuất backup mã hóa','File cần mật khẩu khi khôi phục','BACKUP');
+        const blob = new Blob([raw], { type: 'application/json' });
+        const url = URL.createObjectURL(blob), a = document.createElement('a');
+        a.href = url; a.download = '3P_ma_hoa_' + getTodayDateString() + '.json'; a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        logAction('Xuất backup mã hóa', 'File cần mật khẩu khi khôi phục', 'BACKUP');
         showToast('Đã xuất bản sao mã hóa.');
-      }).catch(e=>showToast('Không thể xuất backup: '+e.message,'error'));
+      }).catch(e => showToast('Không thể xuất backup: ' + e.message, 'error'));
     }
-function importBackup(event) {
-      const file=event.target.files?.[0]; event.target.value='';
+    function importBackup(event) {
+      const file = event.target.files?.[0]; event.target.value = '';
       if (!file) return;
-      if (file.size > 15*1024*1024) {showToast('File quá lớn (tối đa 15 MB).','error');return;}
-      file.text().then(async text=>{
-        const parsed=JSON.parse(text);
-        if (!isEnvelope(parsed) || parsed.iterations!==ITERATIONS) throw Error('Chỉ nhận file backup mã hóa phiên bản này');
-        const pass=prompt('Nhập mật khẩu của file backup mã hóa:');
+      if (file.size > 15 * 1024 * 1024) { showToast('File quá lớn (tối đa 15 MB).', 'error'); return; }
+      file.text().then(async text => {
+        const parsed = JSON.parse(text);
+        if (!isEnvelope(parsed) || parsed.iterations !== ITERATIONS) throw Error('Chỉ nhận file backup mã hóa phiên bản này');
+        const pass = prompt('Nhập mật khẩu của file backup mã hóa:');
         if (!pass) return;
-        const restored=await decryptEnvelope(parsed,pass);
+        const restored = await decryptEnvelope(parsed, pass);
         if (!validPayload(restored)) throw Error('Nội dung backup không hợp lệ');
         if (!confirm('Thay thế toàn bộ dữ liệu hiện tại bằng bản sao này?')) return;
-        state=restored.state; auditCache=restored.audit; backupCache=restored.backups;
-        queueVaultSave(); await flushVault(); syncConfigInputs(); renderCurrentTab();
-        logAction('Khôi phục backup mã hóa','Đã nhập file mã hóa','BACKUP');
+        state = restored.state; auditCache = restored.audit; backupCache = Array.isArray(restored.backups) ? restored.backups : [];
+        await queueVaultSave({ immediate: true }); syncConfigInputs(); renderCurrentTab();
+        logAction('Khôi phục backup mã hóa', 'Đã nhập file mã hóa', 'BACKUP');
         showToast('Đã khôi phục dữ liệu.');
-      }).catch(e=>showToast('Không nhập được: '+e.message,'error'));
+      }).catch(e => showToast('Không nhập được: ' + e.message, 'error'));
     }
     function runAutoBackupIfNeeded() {
-      const backups = getAutoBackups();
+      const backups = getAutoBackups().slice();
       const today = getTodayDateString();
-      // Kiểm tra xem hôm nay đã backup chưa
       const last = backups[backups.length - 1];
-      if (last && last.date === today) return; // đã có backup hôm nay
-
+      if (last && last.date === today) return;
       const snapshot = {
         date: today,
         ts: new Date().toISOString(),
         employees: state.employees.length,
         attendanceDays: Object.keys(state.attendance).length,
-        state: JSON.parse(JSON.stringify(state)) // deep copy
+        state: JSON.parse(JSON.stringify(state))
       };
       backups.push(snapshot);
-      if (backups.length > AUTO_BACKUP_MAX) backups.splice(0, backups.length - AUTO_BACKUP_MAX);
       saveAutoBackups(backups);
       logAction('Auto-backup hàng ngày', `${state.employees.length} NV • ${snapshot.attendanceDays} bảng CC`, 'BACKUP');
     }
-
     function restoreAutoBackup(index) {
       const backups = getAutoBackups();
       const b = backups[index];
@@ -962,16 +1041,12 @@ function importBackup(event) {
       const oldCount = state.employees.length;
       if (!b.state || !Array.isArray(b.state.employees) || !b.state.settings || !b.state.attendance) { showToast('Bản sao lưu không hợp lệ.', 'error'); return; }
       state = JSON.parse(JSON.stringify(b.state));
-      saveState();
-      syncConfigInputs();
-      renderCurrentTab();
-      renderAutoBackupList();
+      saveState({ immediate: true }); syncConfigInputs(); renderCurrentTab(); renderAutoBackupList();
       logAction('Khôi phục auto-backup', `Từ ngày ${b.date}: ${oldCount} NV → ${state.employees.length} NV`, 'BACKUP');
       showToast(`Đã khôi phục bản backup ngày ${b.date}!`);
     }
-
     function deleteAutoBackup(index) {
-      const backups = getAutoBackups();
+      const backups = getAutoBackups().slice();
       if (!backups[index]) return;
       if (!confirm(`Xóa bản auto-backup ngày ${backups[index].date}?`)) return;
       const removed = backups.splice(index, 1)[0];
@@ -980,7 +1055,6 @@ function importBackup(event) {
       logAction('Xóa auto-backup', `Ngày ${removed.date}`, 'BACKUP');
       showToast('Đã xóa bản auto-backup.', 'info');
     }
-
     function renderAutoBackupList() {
       const box = document.getElementById('auto-backup-list');
       if (!box) return;
@@ -989,69 +1063,38 @@ function importBackup(event) {
         box.innerHTML = '<p class="text-slate-400 italic">Chưa có bản backup tự động nào. Hệ thống sẽ tự backup khi bạn mở ứng dụng lần đầu trong ngày.</p>';
         return;
       }
-      // Mới nhất trước
       box.innerHTML = backups.slice().reverse().map((b, revIdx) => {
         const idx = backups.length - 1 - revIdx;
         const d = new Date(b.ts);
-        return `
-          <div class="flex items-center justify-between p-3 bg-slate-50 border border-slate-200 rounded-xl">
-            <div class="flex items-center gap-3">
-              <div class="w-9 h-9 rounded-lg bg-emerald-100 text-emerald-600 flex items-center justify-center">
-                <i class="fa-solid fa-box-archive"></i>
-              </div>
-              <div>
-                <p class="font-semibold text-slate-700">${b.date}</p>
-                <p class="text-[11px] text-slate-500">${b.employees} nhân viên • ${b.attendanceDays} bảng CC • Tạo lúc ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}</p>
-              </div>
+        return `<div class="flex items-center justify-between p-3 bg-slate-50 border border-slate-200 rounded-xl">
+          <div class="flex items-center gap-3">
+            <div class="w-9 h-9 rounded-lg bg-emerald-100 text-emerald-600 flex items-center justify-center"><i class="fa-solid fa-box-archive"></i></div>
+            <div>
+              <p class="font-semibold text-slate-700">${b.date}</p>
+              <p class="text-[11px] text-slate-500">${b.employees} nhân viên • ${b.attendanceDays} bảng CC • Tạo lúc ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}</p>
             </div>
-            <div class="flex gap-1.5">
-              <button onclick="restoreAutoBackup(${idx})" class="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-semibold border border-emerald-200" title="Khôi phục">
-                <i class="fa-solid fa-rotate-left mr-1"></i>Khôi phục
-              </button>
-              <button onclick="deleteAutoBackup(${idx})" class="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-semibold border border-rose-200" title="Xóa">
-                <i class="fa-solid fa-trash"></i>
-              </button>
-            </div>
-          </div>`;
+          </div>
+          <div class="flex gap-1.5">
+            <button onclick="restoreAutoBackup(${idx})" class="px-2.5 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-semibold border border-emerald-200"><i class="fa-solid fa-rotate-left mr-1"></i>Khôi phục</button>
+            <button onclick="deleteAutoBackup(${idx})" class="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-semibold border border-rose-200"><i class="fa-solid fa-trash"></i></button>
+          </div>
+        </div>`;
       }).join('');
     }
 
-
-    let state = {
-      settings: { standardDays: 26, otRate: 1.5 },
-      employees: [],
-      attendance: {}
-    };
-
+    // =================== APP STATE & CORE ===================
+    let state = { settings: { standardDays: 26, otRate: 1.5 }, employees: [], attendance: {}, closedPayroll: {} };
     let currentTab = 'dashboard';
     let currentMonth = getCurrentMonthString();
     let cellEditContext = { empId: null, dateStr: null, status: 'present' };
     let pendingConfirmCallback = null;
 
-    function getCurrentMonthString() {
-      const now = new Date();
-      return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-    }
-    function getTodayDateString() {
-      const now = new Date();
-      return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-    }
-    function formatVND(amount) {
-      return new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' }).format(Math.round(amount || 0));
-    }
-    function formatMonthVN(ym) {
-      if (!ym) return '';
-      const [y, m] = ym.split('-');
-      return `${m}/${y}`;
-    }
-    function getDaysInMonth(ym) {
-      const [y, m] = ym.split('-').map(Number);
-      return new Date(y, m, 0).getDate();
-    }
-    function getDayOfWeekVN(dateStr) {
-      const d = new Date(dateStr + 'T00:00:00');
-      return ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'][d.getDay()];
-    }
+    function getCurrentMonthString() { const now = new Date(); return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`; }
+    function getTodayDateString() { const now = new Date(); return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`; }
+    function formatVND(amount) { return new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'VND' }).format(Math.round(amount || 0)); }
+    function formatMonthVN(ym) { if (!ym) return ''; const [y, m] = ym.split('-'); return `${m}/${y}`; }
+    function getDaysInMonth(ym) { const [y, m] = ym.split('-').map(Number); return new Date(y, m, 0).getDate(); }
+    function getDayOfWeekVN(dateStr) { return ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'][new Date(dateStr + 'T00:00:00').getDay()]; }
 
     function showToast(message, type = 'success') {
       const container = document.getElementById('toast-container');
@@ -1084,8 +1127,7 @@ function importBackup(event) {
     function generateDemoData() {
       const ym = getCurrentMonthString();
       const [year, month] = ym.split('-').map(Number);
-      const today = new Date();
-      const maxDay = Math.min(getDaysInMonth(ym), today.getDate());
+      const maxDay = Math.min(getDaysInMonth(ym), new Date().getDate());
       const demoEmployees = [
         { id: 'e1', code: 'NV001', name: 'Nguyễn Minh Quân', role: 'Trưởng phòng Kỹ thuật', salary: 22000000, allowance: 3000000, leaveQuota: 1.5, status: 'active' },
         { id: 'e2', code: 'NV002', name: 'Trần Thị Thu Hà', role: 'Chuyên viên Nhân sự', salary: 13000000, allowance: 1500000, leaveQuota: 1, status: 'active' },
@@ -1110,24 +1152,20 @@ function importBackup(event) {
           demoAttendance[emp.id][dateStr] = record;
         }
       });
-      return { settings: { standardDays: 26, otRate: 1.5 }, employees: demoEmployees, attendance: demoAttendance };
+      return { settings: { standardDays: 26, otRate: 1.5 }, employees: demoEmployees, attendance: demoAttendance, closedPayroll: {} };
     }
 
-function saveState() { queueVaultSave(); }
-function loadState() { /* Được giải mã trong unlockVault, không đọc dữ liệu rõ sau khi mở khóa. */ }
+    function saveState(options = {}) { return queueVaultSave(options); }
+    function loadState() {}
     function resetDemoData() {
       state = generateDemoData();
-      saveState();
-      syncConfigInputs();
-      renderCurrentTab();
+      saveState({ immediate: true }); syncConfigInputs(); renderCurrentTab();
       logAction('Khôi phục dữ liệu mẫu', `${state.employees.length} nhân viên`, 'DATA');
       showToast('Đã khôi phục dữ liệu mẫu!');
     }
     function clearAllData() {
-      state = { settings: { standardDays: 26, otRate: 1.5 }, employees: [], attendance: {} };
-      saveState();
-      syncConfigInputs();
-      renderCurrentTab();
+      state = { settings: { standardDays: 26, otRate: 1.5 }, employees: [], attendance: {}, closedPayroll: {} };
+      saveState({ immediate: true }); syncConfigInputs(); renderCurrentTab();
       logAction('Xóa toàn bộ dữ liệu', '', 'DATA');
       showToast('Đã xóa toàn bộ dữ liệu!', 'info');
     }
@@ -1140,35 +1178,29 @@ function loadState() { /* Được giải mã trong unlockVault, không đọc d
     function updateSettings() {
       const std = parseFloat(document.getElementById('cfg-standard-days').value);
       const ot = parseFloat(document.getElementById('cfg-ot-rate').value);
-      const oldStd = state.settings.standardDays;
-      const oldOt = state.settings.otRate;
+      const oldStd = state.settings.standardDays, oldOt = state.settings.otRate;
       let changed = false;
       if (std > 0 && std <= 31 && std !== oldStd) { state.settings.standardDays = std; changed = true; }
       if (ot >= 1 && ot <= 5 && ot !== oldOt) { state.settings.otRate = ot; changed = true; }
-      saveState();
-      syncConfigInputs();
-      renderCurrentTab();
-      if (changed) {
-        logAction('Cập nhật cấu hình', `Công chuẩn: ${oldStd}→${state.settings.standardDays}, OT: ${oldOt}→${state.settings.otRate}`, 'SETTINGS');
-      }
+      saveState({ immediate: true }); syncConfigInputs(); renderCurrentTab();
+      if (changed) logAction('Cập nhật cấu hình', `Công chuẩn: ${oldStd}→${state.settings.standardDays}, OT: ${oldOt}→${state.settings.otRate}`, 'SETTINGS');
       showToast('Đã cập nhật cấu hình!');
     }
     function toggleSidebar(open) {
-      const sidebar = document.getElementById('sidebar');
-      const backdrop = document.getElementById('sidebar-backdrop');
+      const sidebar = document.getElementById('sidebar'), backdrop = document.getElementById('sidebar-backdrop');
       if (open) { sidebar.classList.remove('-translate-x-full'); backdrop.classList.remove('hidden'); }
       else { sidebar.classList.add('-translate-x-full'); backdrop.classList.add('hidden'); }
     }
     function switchTab(tabId) {
-      currentTab = tabId;
-      toggleSidebar(false);
+      currentTab = tabId; toggleSidebar(false);
       const titles = { dashboard: 'Tổng quan', employees: 'Quản lý nhân viên', attendance: 'Chấm công hàng ngày', calendar: 'Lịch chấm công tháng', payroll: 'Bảng lương & Phiếu lương', history: 'Lịch sử & Backup dữ liệu' };
       document.getElementById('page-title').textContent = titles[tabId] || '3P Cần Thơ';
       document.querySelectorAll('.tab-content').forEach(el => el.classList.add('hidden'));
       document.getElementById(`tab-${tabId}`).classList.remove('hidden');
       document.querySelectorAll('.nav-btn').forEach(btn => {
-        if (btn.dataset.tab === tabId) btn.className = 'nav-btn w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold bg-brand-600 text-white shadow-md shadow-brand-600/30 transition-all';
-        else btn.className = 'nav-btn w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800 transition-all';
+        btn.className = btn.dataset.tab === tabId
+          ? 'nav-btn w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-semibold bg-brand-600 text-white shadow-md shadow-brand-600/30 transition-all'
+          : 'nav-btn w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium text-slate-400 hover:text-white hover:bg-slate-800 transition-all';
       });
       renderCurrentTab();
     }
@@ -1187,51 +1219,52 @@ function loadState() { /* Được giải mã trong unlockVault, không đọc d
       else if (currentTab === 'attendance') renderDailyAttendance();
       else if (currentTab === 'calendar') renderCalendarMatrix();
       else if (currentTab === 'payroll') renderPayroll();
-      else if (currentTab === 'history') {
-        renderAuditLog();
-        renderAutoBackupList();
-      }
+      else if (currentTab === 'history') { renderAuditLog(); renderAutoBackupList(); loadGDriveClientId(); updateGDriveUI(); }
     }
-    function getClosedPeriod(ym=currentMonth) { return state.closedPayroll && state.closedPayroll[ym]; }
+
+    function getClosedPeriod(ym = currentMonth) { return state.closedPayroll && state.closedPayroll[ym]; }
     function guardClosedDate(dateStr) {
-      if (getClosedPeriod(dateStr.slice(0,7))) { showToast('Kỳ lương đã chốt. Cần mở khóa trước khi sửa chấm công.', 'error'); return true; }
+      if (getClosedPeriod(dateStr.slice(0, 7))) { showToast('Kỳ lương đã chốt. Cần mở khóa trước khi sửa chấm công.', 'error'); return true; }
       return false;
     }
-    function periodEmployees() { const closed=getClosedPeriod(); return closed ? closed.rows.map(r=>r.emp) : state.employees.filter(e=>e.status==='active'); }
-    function periodPayroll(emp) { const closed=getClosedPeriod(); return closed ? closed.rows.find(r=>r.emp.id===emp.id)?.payroll : calculateEmployeePayroll(emp,currentMonth); }
+    function periodEmployees() { const closed = getClosedPeriod(); return closed ? closed.rows.map(r => r.emp) : state.employees.filter(e => e.status === 'active'); }
+    function periodPayroll(emp) { const closed = getClosedPeriod(); return closed ? closed.rows.find(r => r.emp.id === emp.id)?.payroll : calculateEmployeePayroll(emp, currentMonth); }
     function closePayrollPeriod() {
       if (getClosedPeriod()) return;
-      const employees=state.employees.filter(e=>e.status==='active');
-      if (!employees.length) {showToast('Chưa có nhân viên.','error');return;}
-      const rows=employees.map(emp=>({emp:JSON.parse(JSON.stringify(emp)),payroll:calculateEmployeePayroll(emp,currentMonth)}));
-      const missing=rows.filter(r=>r.payroll.incomplete);
-      if (missing.length) {showToast('Chưa thể chốt: '+missing.length+' nhân viên còn thiếu chấm công.','error');renderPayroll();return;}
-      if (!confirm('Chốt kỳ '+currentMonth+'? Bảng lương sẽ được lưu cố định và chấm công bị khóa.')) return;
-      if (!state.closedPayroll) state.closedPayroll={};
-      state.closedPayroll[currentMonth]={closedAt:new Date().toISOString(),settings:JSON.parse(JSON.stringify(state.settings)),rows};
-      logAction('Chốt kỳ lương',currentMonth+' • '+rows.length+' nhân viên','DATA');
-      renderPayroll();showToast('Đã chốt kỳ lương.');
+      const employees = state.employees.filter(e => e.status === 'active');
+      if (!employees.length) { showToast('Chưa có nhân viên.', 'error'); return; }
+      const rows = employees.map(emp => ({ emp: JSON.parse(JSON.stringify(emp)), payroll: calculateEmployeePayroll(emp, currentMonth) }));
+      const missing = rows.filter(r => r.payroll.incomplete);
+      if (missing.length) { showToast('Chưa thể chốt: ' + missing.length + ' nhân viên còn thiếu chấm công.', 'error'); renderPayroll(); return; }
+      if (!confirm('Chốt kỳ ' + currentMonth + '? Bảng lương sẽ được lưu cố định và chấm công bị khóa.')) return;
+      if (!state.closedPayroll) state.closedPayroll = {};
+      state.closedPayroll[currentMonth] = { closedAt: new Date().toISOString(), settings: JSON.parse(JSON.stringify(state.settings)), rows };
+      logAction('Chốt kỳ lương', currentMonth + ' • ' + rows.length + ' nhân viên', 'DATA');
+      saveState({ immediate: true });
+      renderPayroll(); showToast('Đã chốt kỳ lương.');
     }
     function reopenPayrollPeriod() {
       if (!getClosedPeriod()) return;
-      const reason=prompt('Nhập lý do mở khóa kỳ '+currentMonth+' (bắt buộc):');
+      const reason = prompt('Nhập lý do mở khóa kỳ ' + currentMonth + ' (bắt buộc):');
       if (!reason || !reason.trim()) return;
       if (!confirm('Mở khóa kỳ lương? Dữ liệu sau đó có thể thay đổi.')) return;
       delete state.closedPayroll[currentMonth];
-      logAction('Mở khóa kỳ lương',currentMonth+' • '+reason.trim().slice(0,250),'DATA');
-      renderPayroll();showToast('Đã mở khóa kỳ.');
+      logAction('Mở khóa kỳ lương', currentMonth + ' • ' + reason.trim().slice(0, 250), 'DATA');
+      saveState({ immediate: true });
+      renderPayroll(); showToast('Đã mở khóa kỳ.');
     }
+
     function calculateEmployeePayroll(emp, ym) {
       const stdDays = Number(state.settings.standardDays) || 26;
       const otRate = Number(state.settings.otRate) || 1.5;
       const empAtt = state.attendance[emp.id] || {};
       const daysInMonth = getDaysInMonth(ym);
       let workDays = 0, paidLeaveDays = 0, unpaidLeaveDays = 0, otHours = 0, halfDays = 0;
-      const missingDates=[];
+      const missingDates = [];
       for (let d = 1; d <= daysInMonth; d++) {
         const dateStr = `${ym}-${String(d).padStart(2, '0')}`;
         const rec = empAtt[dateStr];
-        if ((!rec || !['present','half','paid_leave','unpaid_leave'].includes(rec.status)) && getDayOfWeekVN(dateStr) !== 'CN') missingDates.push(dateStr);
+        if ((!rec || !['present', 'half', 'paid_leave', 'unpaid_leave'].includes(rec.status)) && getDayOfWeekVN(dateStr) !== 'CN') missingDates.push(dateStr);
         if (!rec) continue;
         if (rec.status === 'present') workDays += 1;
         else if (rec.status === 'half') { workDays += 0.5; halfDays += 1; }
@@ -1240,198 +1273,98 @@ function loadState() { /* Được giải mã trong unlockVault, không đọc d
         otHours += Number(rec.ot || 0);
       }
       const leaveQuota = Number(emp.leaveQuota) || 0;
-      const validPaidLeave = Math.min(paidLeaveDays, leaveQuota);
       const excessPaidLeave = Math.max(0, paidLeaveDays - leaveQuota);
       const excessLeaveDays = unpaidLeaveDays + excessPaidLeave + halfDays * 0.5;
       const dailySalary = emp.salary / stdDays;
       const leaveDeduction = excessLeaveDays * dailySalary;
       const otPay = otHours * (dailySalary / 8) * otRate;
       const netSalary = Math.max(0, emp.salary + (emp.allowance || 0) + otPay - leaveDeduction);
-      return { workDays, paidLeaveDays, validPaidLeave, excessPaidLeave, unpaidLeaveDays, halfDays, missingDates, incomplete: missingDates.length > 0, excessLeaveDays, otHours, dailySalary, leaveDeduction, otPay, netSalary };
+      return { workDays, paidLeaveDays, excessPaidLeave, unpaidLeaveDays, halfDays, missingDates, incomplete: missingDates.length > 0, excessLeaveDays, otHours, dailySalary, leaveDeduction, otPay, netSalary };
     }
 
-    function safeText(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+    function safeText(v) { return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
     function renderDashboard() {
       const activeEmps = periodEmployees();
       let totalPayroll = 0, totalOT = 0, totalExcess = 0;
-      const summaryRows = activeEmps.map(emp => {
-        const p = periodPayroll(emp);
-        totalPayroll += p.netSalary; totalOT += p.otHours; totalExcess += p.excessLeaveDays;
-        return { emp, p };
-      });
+      const summaryRows = activeEmps.map(emp => { const p = periodPayroll(emp); totalPayroll += p.netSalary; totalOT += p.otHours; totalExcess += p.excessLeaveDays; return { emp, p }; });
       document.getElementById('dashboard-kpis').innerHTML = `
-        <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs flex items-center justify-between">
-          <div><p class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Nhân viên đang làm</p>
-          <h4 class="text-2xl font-extrabold text-slate-900 mt-1">${activeEmps.length}</h4>
-          <p class="text-xs text-slate-400 mt-1">Tổng: ${state.employees.length}</p></div>
-          <div class="w-12 h-12 rounded-2xl bg-brand-50 text-brand-600 flex items-center justify-center text-xl"><i class="fa-solid fa-users"></i></div>
-        </div>
-        <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs flex items-center justify-between">
-          <div><p class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Tổng quỹ lương kỳ ${formatMonthVN(currentMonth)}</p>
-          <h4 class="text-2xl font-extrabold text-emerald-600 mt-1">${formatVND(totalPayroll)}</h4>
-          <p class="text-xs text-slate-400 mt-1">Đã trừ vượt phép & cộng OT</p></div>
-          <div class="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center text-xl"><i class="fa-solid fa-wallet"></i></div>
-        </div>
-        <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs flex items-center justify-between">
-          <div><p class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Tổng giờ OT</p>
-          <h4 class="text-2xl font-extrabold text-purple-600 mt-1">${totalOT} giờ</h4>
-          <p class="text-xs text-slate-400 mt-1">Hệ số ${state.settings.otRate}x</p></div>
-          <div class="w-12 h-12 rounded-2xl bg-purple-50 text-purple-600 flex items-center justify-center text-xl"><i class="fa-solid fa-business-time"></i></div>
-        </div>
-        <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs flex items-center justify-between">
-          <div><p class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Ngày nghỉ vượt phép</p>
-          <h4 class="text-2xl font-extrabold text-rose-600 mt-1">${totalExcess} ngày</h4>
-          <p class="text-xs text-slate-400 mt-1">Tự động khấu trừ</p></div>
-          <div class="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center text-xl"><i class="fa-solid fa-calendar-xmark"></i></div>
-        </div>`;
+        <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs flex items-center justify-between"><div><p class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Nhân viên đang làm</p><h4 class="text-2xl font-extrabold text-slate-900 mt-1">${activeEmps.length}</h4><p class="text-xs text-slate-400 mt-1">Tổng: ${state.employees.length}</p></div><div class="w-12 h-12 rounded-2xl bg-brand-50 text-brand-600 flex items-center justify-center text-xl"><i class="fa-solid fa-users"></i></div></div>
+        <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs flex items-center justify-between"><div><p class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Tổng quỹ lương kỳ ${formatMonthVN(currentMonth)}</p><h4 class="text-2xl font-extrabold text-emerald-600 mt-1">${formatVND(totalPayroll)}</h4><p class="text-xs text-slate-400 mt-1">Đã trừ vượt phép & cộng OT</p></div><div class="w-12 h-12 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center text-xl"><i class="fa-solid fa-wallet"></i></div></div>
+        <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs flex items-center justify-between"><div><p class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Tổng giờ OT</p><h4 class="text-2xl font-extrabold text-purple-600 mt-1">${totalOT} giờ</h4><p class="text-xs text-slate-400 mt-1">Hệ số ${state.settings.otRate}x</p></div><div class="w-12 h-12 rounded-2xl bg-purple-50 text-purple-600 flex items-center justify-center text-xl"><i class="fa-solid fa-business-time"></i></div></div>
+        <div class="bg-white rounded-2xl p-5 border border-slate-200 shadow-xs flex items-center justify-between"><div><p class="text-xs font-semibold text-slate-500 uppercase tracking-wider">Ngày nghỉ vượt phép</p><h4 class="text-2xl font-extrabold text-rose-600 mt-1">${totalExcess} ngày</h4><p class="text-xs text-slate-400 mt-1">Tự động khấu trừ</p></div><div class="w-12 h-12 rounded-2xl bg-rose-50 text-rose-600 flex items-center justify-center text-xl"><i class="fa-solid fa-calendar-xmark"></i></div></div>`;
       const tbody = document.getElementById('dashboard-summary-tbody');
-      if (summaryRows.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="5" class="px-5 py-8 text-center text-slate-400">Chưa có nhân viên. Hãy thêm hoặc khôi phục dữ liệu mẫu.</td></tr>`;
-        return;
-      }
-      tbody.innerHTML = summaryRows.map(({ emp, p }) => `
-        <tr class="hover:bg-slate-50/80">
-          <td class="px-5 py-3.5"><div class="font-semibold text-slate-800">${safeText(emp.name)}</div><div class="text-xs text-slate-400">${safeText(emp.code)} • ${safeText(emp.role)}</div></td>
-          <td class="px-4 py-3.5 text-center font-semibold">${p.workDays}</td>
-          <td class="px-4 py-3.5 text-center">${p.excessLeaveDays > 0 ? `<span class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold bg-rose-50 text-rose-700">${p.excessLeaveDays}</span>` : `<span class="text-xs text-slate-400">0</span>`}</td>
-          <td class="px-4 py-3.5 text-center">${p.otHours > 0 ? `<span class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold bg-purple-50 text-purple-700">${p.otHours}h</span>` : `<span class="text-xs text-slate-400">0</span>`}</td>
-          <td class="px-5 py-3.5 text-right font-bold text-emerald-700">${formatVND(p.netSalary)}</td>
-        </tr>`).join('');
+      if (!summaryRows.length) { tbody.innerHTML = `<tr><td colspan="5" class="px-5 py-8 text-center text-slate-400">Chưa có nhân viên. Hãy thêm hoặc khôi phục dữ liệu mẫu.</td></tr>`; return; }
+      tbody.innerHTML = summaryRows.map(({ emp, p }) => `<tr class="hover:bg-slate-50/80"><td class="px-5 py-3.5"><div class="font-semibold text-slate-800">${safeText(emp.name)}</div><div class="text-xs text-slate-400">${safeText(emp.code)} • ${safeText(emp.role)}</div></td><td class="px-4 py-3.5 text-center font-semibold">${p.workDays}</td><td class="px-4 py-3.5 text-center">${p.excessLeaveDays > 0 ? `<span class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold bg-rose-50 text-rose-700">${p.excessLeaveDays}</span>` : `<span class="text-xs text-slate-400">0</span>`}</td><td class="px-4 py-3.5 text-center">${p.otHours > 0 ? `<span class="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold bg-purple-50 text-purple-700">${p.otHours}h</span>` : `<span class="text-xs text-slate-400">0</span>`}</td><td class="px-5 py-3.5 text-right font-bold text-emerald-700">${formatVND(p.netSalary)}</td></tr>`).join('');
     }
 
     function renderEmployees() {
       const q = (document.getElementById('emp-search').value || '').trim().toLowerCase();
       const filtered = state.employees.filter(e => e.code.toLowerCase().includes(q) || e.name.toLowerCase().includes(q) || e.role.toLowerCase().includes(q));
       const tbody = document.getElementById('employees-tbody');
-      if (filtered.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="8" class="px-5 py-10 text-center text-slate-400">Không tìm thấy nhân viên.</td></tr>`;
-        return;
-      }
-      tbody.innerHTML = filtered.map(emp => `
-        <tr class="hover:bg-slate-50/80">
-          <td class="px-5 py-3.5 font-mono text-xs font-bold text-brand-600">${safeText(emp.code)}</td>
-          <td class="px-5 py-3.5 font-semibold text-slate-800">${safeText(emp.name)}</td>
-          <td class="px-4 py-3.5 text-slate-600">${safeText(emp.role)}</td>
-          <td class="px-4 py-3.5 text-right font-medium">${formatVND(emp.salary)}</td>
-          <td class="px-4 py-3.5 text-right text-slate-600">${formatVND(emp.allowance)}</td>
-          <td class="px-4 py-3.5 text-center">${emp.leaveQuota}</td>
-          <td class="px-4 py-3.5 text-center">${emp.status === 'active' ? `<span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/70">Đang làm</span>` : `<span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-500">Nghỉ việc</span>`}</td>
-          <td class="px-5 py-3.5 text-right whitespace-nowrap">
-            <button onclick="openEmployeeModal('${emp.id}')" class="p-2 rounded-lg text-slate-500 hover:text-brand-600 hover:bg-brand-50"><i class="fa-solid fa-pen-to-square"></i></button>
-            <button onclick="deleteEmployee('${emp.id}')" class="p-2 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50"><i class="fa-solid fa-trash-can"></i></button>
-          </td>
-        </tr>`).join('');
+      if (!filtered.length) { tbody.innerHTML = `<tr><td colspan="8" class="px-5 py-10 text-center text-slate-400">Không tìm thấy nhân viên.</td></tr>`; return; }
+      tbody.innerHTML = filtered.map(emp => `<tr class="hover:bg-slate-50/80"><td class="px-5 py-3.5 font-mono text-xs font-bold text-brand-600">${safeText(emp.code)}</td><td class="px-5 py-3.5 font-semibold text-slate-800">${safeText(emp.name)}</td><td class="px-4 py-3.5 text-slate-600">${safeText(emp.role)}</td><td class="px-4 py-3.5 text-right font-medium">${formatVND(emp.salary)}</td><td class="px-4 py-3.5 text-right text-slate-600">${formatVND(emp.allowance)}</td><td class="px-4 py-3.5 text-center">${emp.leaveQuota}</td><td class="px-4 py-3.5 text-center">${emp.status === 'active' ? `<span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200/70">Đang làm</span>` : `<span class="inline-flex px-2.5 py-0.5 rounded-full text-xs font-semibold bg-slate-100 text-slate-500">Nghỉ việc</span>`}</td><td class="px-5 py-3.5 text-right whitespace-nowrap"><button onclick="openEmployeeModal('${emp.id}')" class="p-2 rounded-lg text-slate-500 hover:text-brand-600 hover:bg-brand-50"><i class="fa-solid fa-pen-to-square"></i></button><button onclick="deleteEmployee('${emp.id}')" class="p-2 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50"><i class="fa-solid fa-trash-can"></i></button></td></tr>`).join('');
     }
-
     function openEmployeeModal(empId = null) {
-      const form = document.getElementById('employee-form');
-      form.reset();
-      document.getElementById('emp-id').value = '';
+      const form = document.getElementById('employee-form'); form.reset(); document.getElementById('emp-id').value = '';
       if (empId) {
-        const emp = state.employees.find(e => e.id === empId);
-        if (!emp) return;
+        const emp = state.employees.find(e => e.id === empId); if (!emp) return;
         document.getElementById('emp-modal-title').textContent = 'Chỉnh sửa nhân viên';
-        document.getElementById('emp-id').value = emp.id;
-        document.getElementById('emp-code').value = emp.code;
-        document.getElementById('emp-name').value = emp.name;
-        document.getElementById('emp-role').value = emp.role;
-        document.getElementById('emp-salary').value = emp.salary;
-        document.getElementById('emp-allowance').value = emp.allowance || 0;
-        document.getElementById('emp-leave-quota').value = emp.leaveQuota ?? 1;
-        document.getElementById('emp-status').value = emp.status;
+        document.getElementById('emp-id').value = emp.id; document.getElementById('emp-code').value = emp.code;
+        document.getElementById('emp-name').value = emp.name; document.getElementById('emp-role').value = emp.role;
+        document.getElementById('emp-salary').value = emp.salary; document.getElementById('emp-allowance').value = emp.allowance || 0;
+        document.getElementById('emp-leave-quota').value = emp.leaveQuota ?? 1; document.getElementById('emp-status').value = emp.status;
       } else {
         document.getElementById('emp-modal-title').textContent = 'Thêm nhân viên mới';
         document.getElementById('emp-code').value = `NV${String(state.employees.length + 1).padStart(3, '0')}`;
       }
-      const modal = document.getElementById('employee-modal');
-      modal.classList.remove('hidden'); modal.classList.add('flex');
+      const modal = document.getElementById('employee-modal'); modal.classList.remove('hidden'); modal.classList.add('flex');
     }
-    function closeEmployeeModal() {
-      document.getElementById('employee-modal').classList.add('hidden');
-      document.getElementById('employee-modal').classList.remove('flex');
-    }
+    function closeEmployeeModal() { const modal = document.getElementById('employee-modal'); modal.classList.add('hidden'); modal.classList.remove('flex'); }
     function saveEmployee(e) {
       e.preventDefault();
       const id = document.getElementById('emp-id').value;
-      const data = {
-        code: document.getElementById('emp-code').value.trim(),
-        name: document.getElementById('emp-name').value.trim(),
-        role: document.getElementById('emp-role').value.trim(),
-        salary: Number(document.getElementById('emp-salary').value) || 0,
-        allowance: Number(document.getElementById('emp-allowance').value) || 0,
-        leaveQuota: Number(document.getElementById('emp-leave-quota').value) || 0,
-        status: document.getElementById('emp-status').value
-      };
-      if (id) {
-        const idx = state.employees.findIndex(emp => emp.id === id);
-        if (idx !== -1) state.employees[idx] = { ...state.employees[idx], ...data };
-        showToast('Đã cập nhật nhân viên!');
-      } else {
-        state.employees.push({ id: 'e' + Date.now(), ...data });
-        showToast('Đã thêm nhân viên mới!');
-      }
-      saveState();
+      const data = { code: document.getElementById('emp-code').value.trim(), name: document.getElementById('emp-name').value.trim(), role: document.getElementById('emp-role').value.trim(), salary: Number(document.getElementById('emp-salary').value) || 0, allowance: Number(document.getElementById('emp-allowance').value) || 0, leaveQuota: Number(document.getElementById('emp-leave-quota').value) || 0, status: document.getElementById('emp-status').value };
+      if (id) { const idx = state.employees.findIndex(emp => emp.id === id); if (idx !== -1) state.employees[idx] = { ...state.employees[idx], ...data }; showToast('Đã cập nhật nhân viên!'); }
+      else { state.employees.push({ id: 'e' + Date.now(), ...data }); showToast('Đã thêm nhân viên mới!'); }
       logAction(id ? 'Sửa nhân viên' : 'Thêm nhân viên', `${data.code} - ${data.name}`, 'EMPLOYEE');
-      closeEmployeeModal();
-      renderEmployees();
+      saveState({ immediate: true }); closeEmployeeModal(); renderEmployees();
     }
     function deleteEmployee(empId) {
-      const emp = state.employees.find(e => e.id === empId);
-      if (!emp) return;
+      const emp = state.employees.find(e => e.id === empId); if (!emp) return;
       confirmAction(`Xóa nhân viên ${safeText(emp.name)}?`, 'Dữ liệu chấm công cũng sẽ bị xóa.', () => {
-        state.employees = state.employees.filter(e => e.id !== empId);
-        delete state.attendance[empId];
+        state.employees = state.employees.filter(e => e.id !== empId); delete state.attendance[empId];
         logAction('Xóa nhân viên', `${safeText(emp.code)} - ${safeText(emp.name)}`, 'EMPLOYEE');
-        saveState();
-        renderEmployees();
-        showToast('Đã xóa nhân viên!', 'info');
+        saveState({ immediate: true }); renderEmployees(); showToast('Đã xóa nhân viên!', 'info');
       });
     }
 
     function setTodayAttendanceDate() {
-      const today = getTodayDateString();
-      document.getElementById('att-date').value = today;
-      const ym = today.slice(0, 7);
-      if (ym !== currentMonth) { currentMonth = ym; document.getElementById('global-month').value = ym; }
+      const today = getTodayDateString(); document.getElementById('att-date').value = today;
+      const ym = today.slice(0, 7); if (ym !== currentMonth) { currentMonth = ym; document.getElementById('global-month').value = ym; }
       renderDailyAttendance();
     }
     function getStatusBtnClass(active, type) {
       if (!active) return 'bg-slate-50 text-slate-500 border-slate-200 hover:bg-slate-100';
-      const map = { present: 'bg-emerald-600 text-white border-emerald-600', half: 'bg-amber-500 text-white border-amber-500', paid_leave: 'bg-blue-600 text-white border-blue-600', unpaid_leave: 'bg-rose-600 text-white border-rose-600' };
-      return map[type] || '';
+      return ({ present: 'bg-emerald-600 text-white border-emerald-600', half: 'bg-amber-500 text-white border-amber-500', paid_leave: 'bg-blue-600 text-white border-blue-600', unpaid_leave: 'bg-rose-600 text-white border-rose-600' })[type] || '';
     }
     function renderDailyAttendance() {
       const dateStr = document.getElementById('att-date').value || getTodayDateString();
       const activeEmps = state.employees.filter(e => e.status === 'active');
       const tbody = document.getElementById('daily-attendance-tbody');
-      if (activeEmps.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="4" class="px-5 py-10 text-center text-slate-400">Chưa có nhân viên đang làm việc.</td></tr>`;
-        return;
-      }
+      if (!activeEmps.length) { tbody.innerHTML = `<tr><td colspan="4" class="px-5 py-10 text-center text-slate-400">Chưa có nhân viên đang làm việc.</td></tr>`; return; }
       tbody.innerHTML = activeEmps.map(emp => {
         const rec = (state.attendance[emp.id] && state.attendance[emp.id][dateStr]) || { status: '', ot: 0, note: '' };
-        return `
-          <tr class="hover:bg-slate-50/70">
-            <td class="px-5 py-3.5 whitespace-nowrap"><div class="font-semibold text-slate-800">${safeText(emp.name)}</div><div class="text-xs text-slate-400">${safeText(emp.code)}</div></td>
-            <td class="px-4 py-3.5">
-              <div class="flex flex-wrap gap-1.5">
-                <button onclick="setAttendanceStatus('${emp.id}','${dateStr}','present')" class="px-2.5 py-1.5 rounded-lg border text-xs font-semibold ${getStatusBtnClass(rec.status==='present','present')}">Đủ công</button>
-                <button onclick="setAttendanceStatus('${emp.id}','${dateStr}','half')" class="px-2.5 py-1.5 rounded-lg border text-xs font-semibold ${getStatusBtnClass(rec.status==='half','half')}">Nửa ngày</button>
-                <button onclick="setAttendanceStatus('${emp.id}','${dateStr}','paid_leave')" class="px-2.5 py-1.5 rounded-lg border text-xs font-semibold ${getStatusBtnClass(rec.status==='paid_leave','paid_leave')}">Nghỉ phép</button>
-                <button onclick="setAttendanceStatus('${emp.id}','${dateStr}','unpaid_leave')" class="px-2.5 py-1.5 rounded-lg border text-xs font-semibold ${getStatusBtnClass(rec.status==='unpaid_leave','unpaid_leave')}">Không phép</button>
-              </div>
-            </td>
-            <td class="px-4 py-3.5 text-center">
-              <input type="number" min="0" max="12" step="0.5" value="${rec.ot||0}"
-                onchange="setAttendanceField('${emp.id}','${dateStr}','ot',Number(this.value))"
-                class="w-20 px-2.5 py-1.5 text-center border border-slate-200 rounded-lg text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-purple-500" title="Có thể đặt = 0" />
-            </td>
-            <td class="px-5 py-3.5">
-              <input type="text" value="${safeText(rec.note||'')}" placeholder="Ghi chú..."
-                onchange="setAttendanceField('${emp.id}','${dateStr}','note',this.value)"
-                class="w-full min-w-[140px] px-3 py-1.5 border border-slate-200 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-brand-500" />
-            </td>
-          </tr>`;
+        return `<tr class="hover:bg-slate-50/70">
+          <td class="px-5 py-3.5 whitespace-nowrap"><div class="font-semibold text-slate-800">${safeText(emp.name)}</div><div class="text-xs text-slate-400">${safeText(emp.code)}</div></td>
+          <td class="px-4 py-3.5"><div class="flex flex-wrap gap-1.5">
+            <button onclick="setAttendanceStatus('${emp.id}','${dateStr}','present')" class="px-2.5 py-1.5 rounded-lg border text-xs font-semibold ${getStatusBtnClass(rec.status === 'present', 'present')}">Đủ công</button>
+            <button onclick="setAttendanceStatus('${emp.id}','${dateStr}','half')" class="px-2.5 py-1.5 rounded-lg border text-xs font-semibold ${getStatusBtnClass(rec.status === 'half', 'half')}">Nửa ngày</button>
+            <button onclick="setAttendanceStatus('${emp.id}','${dateStr}','paid_leave')" class="px-2.5 py-1.5 rounded-lg border text-xs font-semibold ${getStatusBtnClass(rec.status === 'paid_leave', 'paid_leave')}">Nghỉ phép</button>
+            <button onclick="setAttendanceStatus('${emp.id}','${dateStr}','unpaid_leave')" class="px-2.5 py-1.5 rounded-lg border text-xs font-semibold ${getStatusBtnClass(rec.status === 'unpaid_leave', 'unpaid_leave')}">Không phép</button>
+          </div></td>
+          <td class="px-4 py-3.5 text-center"><input type="number" min="0" max="12" step="0.5" value="${rec.ot || 0}" onchange="setAttendanceField('${emp.id}','${dateStr}','ot',Number(this.value))" class="w-20 px-2.5 py-1.5 text-center border border-slate-200 rounded-lg text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-purple-500" /></td>
+          <td class="px-5 py-3.5"><input type="text" value="${safeText(rec.note || '')}" placeholder="Ghi chú..." onchange="setAttendanceField('${emp.id}','${dateStr}','note',this.value)" class="w-full min-w-[140px] px-3 py-1.5 border border-slate-200 rounded-lg text-xs focus:outline-none focus:ring-2 focus:ring-brand-500" /></td>
+        </tr>`;
       }).join('');
     }
     function ensureAttendanceRecord(empId, dateStr) {
@@ -1441,123 +1374,88 @@ function loadState() { /* Được giải mã trong unlockVault, không đọc d
     }
     function setAttendanceStatus(empId, dateStr, status) {
       if (guardClosedDate(dateStr)) return;
-      const emp = state.employees.find(e => e.id === empId);
-      const rec = ensureAttendanceRecord(empId, dateStr);
-      const oldStatus = rec.status;
-      rec.status = status;
-      saveState();
-      renderDailyAttendance();
+      const emp = state.employees.find(e => e.id === empId), rec = ensureAttendanceRecord(empId, dateStr), oldStatus = rec.status;
+      rec.status = status; renderDailyAttendance();
       if (oldStatus !== status && emp) {
-        const statusLabels = { present: 'Đủ công', half: 'Nửa ngày', paid_leave: 'Nghỉ phép', unpaid_leave: 'Không phép' };
-        logAction('Chấm công', `${safeText(emp.code)} - ${dateStr}: ${statusLabels[oldStatus] || oldStatus || '∅'} → ${statusLabels[status]}`, 'ATTENDANCE');
-      }
+        const labels = { present: 'Đủ công', half: 'Nửa ngày', paid_leave: 'Nghỉ phép', unpaid_leave: 'Không phép' };
+        logAction('Chấm công', `${safeText(emp.code)} - ${dateStr}: ${labels[oldStatus] || oldStatus || '∅'} → ${labels[status]}`, 'ATTENDANCE');
+      } else saveState();
     }
     function setAttendanceField(empId, dateStr, field, value) {
       if (guardClosedDate(dateStr)) return;
-      const emp = state.employees.find(e => e.id === empId);
-      const rec = ensureAttendanceRecord(empId, dateStr);
-      const oldVal = rec[field];
+      const emp = state.employees.find(e => e.id === empId), rec = ensureAttendanceRecord(empId, dateStr), oldVal = rec[field];
       if (field === 'ot' && (!Number.isFinite(value) || value < 0 || value > 12)) { showToast('Giờ OT phải từ 0 đến 12.', 'error'); renderDailyAttendance(); return; }
       rec[field] = value;
-      saveState();
-      if (emp && oldVal !== value) {
-        const fieldName = field === 'ot' ? 'OT' : 'ghi chú';
-        logAction('Sửa chấm công', `${safeText(emp.code)} - ${dateStr}: ${fieldName} = ${value}`, 'ATTENDANCE');
-      }
+      if (emp && oldVal !== value) logAction('Sửa chấm công', `${safeText(emp.code)} - ${dateStr}: ${field === 'ot' ? 'OT' : 'ghi chú'} = ${value}`, 'ATTENDANCE');
+      else saveState();
     }
     function markAllPresent() {
       const dateStr = document.getElementById('att-date').value || getTodayDateString();
       if (guardClosedDate(dateStr)) return;
-      state.employees.filter(e => e.status === 'active').forEach(emp => {
-        const rec = ensureAttendanceRecord(emp.id, dateStr);
-        rec.status = 'present';
-      });
-      saveState();
-      renderDailyAttendance();
-      showToast(`Đã điểm danh đủ công ngày ${dateStr}!`);
-      logAction('Điểm danh tất cả', `Ngày ${dateStr}: ${state.employees.filter(e=>e.status==='active').length} nhân viên`, 'ATTENDANCE');
+      const active = state.employees.filter(e => e.status === 'active');
+      active.forEach(emp => { ensureAttendanceRecord(emp.id, dateStr).status = 'present'; });
+      renderDailyAttendance(); showToast(`Đã điểm danh đủ công ngày ${dateStr}!`);
+      logAction('Điểm danh tất cả', `Ngày ${dateStr}: ${active.length} nhân viên`, 'ATTENDANCE');
     }
 
     function renderCalendarMatrix() {
-      const daysInMonth = getDaysInMonth(currentMonth);
-      const activeEmps = state.employees.filter(e => e.status === 'active');
+      const daysInMonth = getDaysInMonth(currentMonth), activeEmps = state.employees.filter(e => e.status === 'active');
       let thHtml = `<tr class="bg-slate-50 text-slate-600 border-b border-slate-200"><th class="sticky-col px-4 py-3 font-bold text-left min-w-[180px]">Nhân viên</th>`;
       for (let d = 1; d <= daysInMonth; d++) {
-        const dateStr = `${currentMonth}-${String(d).padStart(2,'0')}`;
-        const dow = getDayOfWeekVN(dateStr);
-        const isSun = dow === 'CN';
+        const dateStr = `${currentMonth}-${String(d).padStart(2, '0')}`, dow = getDayOfWeekVN(dateStr), isSun = dow === 'CN';
         thHtml += `<th class="px-1 py-2 text-center min-w-[36px] ${isSun ? 'bg-rose-50/70 text-rose-500' : ''}"><div class="font-bold text-[11px]">${d}</div><div class="text-[9px] opacity-75">${dow}</div></th>`;
       }
-      thHtml += `<th class="px-3 py-3 text-center font-bold bg-slate-100 min-w-[60px]">Công</th></tr>`;
-      document.getElementById('calendar-matrix-thead').innerHTML = thHtml;
+      document.getElementById('calendar-matrix-thead').innerHTML = thHtml + `<th class="px-3 py-3 text-center font-bold bg-slate-100 min-w-[60px]">Công</th></tr>`;
       const tbody = document.getElementById('calendar-matrix-tbody');
-      if (activeEmps.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="${daysInMonth+2}" class="px-5 py-10 text-center text-slate-400">Chưa có nhân viên.</td></tr>`;
-        return;
-      }
+      if (!activeEmps.length) { tbody.innerHTML = `<tr><td colspan="${daysInMonth + 2}" class="px-5 py-10 text-center text-slate-400">Chưa có nhân viên.</td></tr>`; return; }
       tbody.innerHTML = activeEmps.map(emp => {
         const p = calculateEmployeePayroll(emp, currentMonth);
         let rowHtml = `<tr class="hover:bg-slate-50/50"><td class="sticky-col px-4 py-2.5 border-r border-slate-100"><div class="font-semibold text-slate-800 truncate max-w-[160px]">${safeText(emp.name)}</div><div class="text-[10px] text-slate-400">${safeText(emp.code)} • Phép: ${emp.leaveQuota}</div></td>`;
         for (let d = 1; d <= daysInMonth; d++) {
-          const dateStr = `${currentMonth}-${String(d).padStart(2,'0')}`;
-          const rec = state.attendance[emp.id] && state.attendance[emp.id][dateStr];
-          const isSun = getDayOfWeekVN(dateStr) === 'CN';
-          let cellClass = isSun ? 'bg-rose-50/30 text-slate-300' : 'bg-white text-slate-300';
-          let label = '·';
+          const dateStr = `${currentMonth}-${String(d).padStart(2, '0')}`, rec = state.attendance[emp.id] && state.attendance[emp.id][dateStr], isSun = getDayOfWeekVN(dateStr) === 'CN';
+          let cellClass = isSun ? 'bg-rose-50/30 text-slate-300' : 'bg-white text-slate-300', label = '·';
           if (rec) {
-            if (rec.status === 'present') {
-              cellClass = rec.ot > 0 ? 'bg-purple-100 text-purple-800 font-bold ring-1 ring-inset ring-purple-300' : 'bg-emerald-100 text-emerald-800 font-bold';
-              label = rec.ot > 0 ? `+${rec.ot}` : '1';
-            } else if (rec.status === 'half') { cellClass = 'bg-amber-100 text-amber-800 font-bold'; label = '0.5'; }
+            if (rec.status === 'present') { cellClass = rec.ot > 0 ? 'bg-purple-100 text-purple-800 font-bold ring-1 ring-inset ring-purple-300' : 'bg-emerald-100 text-emerald-800 font-bold'; label = rec.ot > 0 ? `+${rec.ot}` : '1'; }
+            else if (rec.status === 'half') { cellClass = 'bg-amber-100 text-amber-800 font-bold'; label = '0.5'; }
             else if (rec.status === 'paid_leave') { cellClass = 'bg-blue-100 text-blue-800 font-bold'; label = 'P'; }
             else if (rec.status === 'unpaid_leave') { cellClass = 'bg-rose-100 text-rose-800 font-bold'; label = 'KP'; }
           }
-          rowHtml += `<td class="p-0.5 text-center border-r border-slate-100/70"><button onclick="openCellModal('${emp.id}','${dateStr}')" class="w-full h-8 rounded-md text-[11px] flex items-center justify-center hover:scale-105 transition-transform ${cellClass}" title="${safeText(emp.name)} - ${dateStr}">${label}</button></td>`;
+          rowHtml += `<td class="p-0.5 text-center border-r border-slate-100/70"><button onclick="openCellModal('${emp.id}','${dateStr}')" class="w-full h-8 rounded-md text-[11px] flex items-center justify-center hover:scale-105 transition-transform ${cellClass}">${label}</button></td>`;
         }
-        rowHtml += `<td class="px-2 py-2 text-center font-extrabold text-brand-700 bg-slate-50">${p.workDays}</td></tr>`;
-        return rowHtml;
+        return rowHtml + `<td class="px-2 py-2 text-center font-extrabold text-brand-700 bg-slate-50">${p.workDays}</td></tr>`;
       }).join('');
     }
     function openCellModal(empId, dateStr) {
-      const emp = state.employees.find(e => e.id === empId);
-      if (!emp) return;
+      const emp = state.employees.find(e => e.id === empId); if (!emp) return;
       const rec = (state.attendance[empId] && state.attendance[empId][dateStr]) || { status: 'present', ot: 0, note: '' };
       cellEditContext = { empId, dateStr, status: rec.status || 'present' };
       document.getElementById('cell-modal-subtitle').textContent = `${safeText(emp.name)} • ${dateStr}`;
       document.getElementById('cell-ot-input').value = rec.ot || 0;
       document.getElementById('cell-note-input').value = rec.note || '';
       selectCellStatus(cellEditContext.status);
-      const modal = document.getElementById('cell-modal');
-      modal.classList.remove('hidden'); modal.classList.add('flex');
+      const modal = document.getElementById('cell-modal'); modal.classList.remove('hidden'); modal.classList.add('flex');
     }
-    function closeCellModal() {
-      document.getElementById('cell-modal').classList.add('hidden');
-      document.getElementById('cell-modal').classList.remove('flex');
-    }
+    function closeCellModal() { const modal = document.getElementById('cell-modal'); modal.classList.add('hidden'); modal.classList.remove('flex'); }
     function selectCellStatus(status) {
       cellEditContext.status = status;
       document.querySelectorAll('.cell-opt').forEach(btn => {
-        if (btn.dataset.status === status) btn.className = 'cell-opt px-3 py-2.5 rounded-xl border-2 border-brand-600 bg-brand-50 text-brand-800 text-xs font-bold flex items-center justify-center gap-1.5 transition-all';
-        else btn.className = 'cell-opt px-3 py-2.5 rounded-xl border border-slate-200 bg-white text-slate-600 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-50 transition-all';
+        btn.className = btn.dataset.status === status
+          ? 'cell-opt px-3 py-2.5 rounded-xl border-2 border-brand-600 bg-brand-50 text-brand-800 text-xs font-bold flex items-center justify-center gap-1.5 transition-all'
+          : 'cell-opt px-3 py-2.5 rounded-xl border border-slate-200 bg-white text-slate-600 text-xs font-semibold flex items-center justify-center gap-1.5 hover:bg-slate-50 transition-all';
       });
     }
     function saveCellModal() {
       const { empId, dateStr, status } = cellEditContext;
       if (guardClosedDate(dateStr)) return;
-      const emp = state.employees.find(e => e.id === empId);
-      const rec = ensureAttendanceRecord(empId, dateStr);
-      rec.status = status;
+      const emp = state.employees.find(e => e.id === empId), rec = ensureAttendanceRecord(empId, dateStr);
       const otValue = Number(document.getElementById('cell-ot-input').value);
       if (!Number.isFinite(otValue) || otValue < 0 || otValue > 12) { showToast('Giờ OT phải từ 0 đến 12.', 'error'); return; }
-      rec.ot = otValue;
-      rec.note = document.getElementById('cell-note-input').value.trim();
-      saveState();
-      closeCellModal();
-      renderCalendarMatrix();
+      rec.status = status; rec.ot = otValue; rec.note = document.getElementById('cell-note-input').value.trim();
+      closeCellModal(); renderCalendarMatrix();
       if (emp) {
-        const statusLabels = { present: 'Đủ công', half: 'Nửa ngày', paid_leave: 'Nghỉ phép', unpaid_leave: 'Không phép' };
-        logAction('Cập nhật ô công', `${safeText(emp.code)} - ${dateStr}: ${statusLabels[status] || status} • OT=${rec.ot}h${rec.note ? ' • "'+rec.note+'"' : ''}`, 'ATTENDANCE');
-      }
+        const labels = { present: 'Đủ công', half: 'Nửa ngày', paid_leave: 'Nghỉ phép', unpaid_leave: 'Không phép' };
+        logAction('Cập nhật ô công', `${safeText(emp.code)} - ${dateStr}: ${labels[status] || status} • OT=${rec.ot}h${rec.note ? ' • "' + rec.note + '"' : ''}`, 'ATTENDANCE');
+      } else saveState();
       showToast('Đã cập nhật chấm công!');
     }
     function clearCellRecord() {
@@ -1566,425 +1464,178 @@ function loadState() { /* Được giải mã trong unlockVault, không đọc d
       const emp = state.employees.find(e => e.id === empId);
       if (state.attendance[empId] && state.attendance[empId][dateStr]) {
         delete state.attendance[empId][dateStr];
-        saveState();
         if (emp) logAction('Xóa dữ liệu ngày', `${safeText(emp.code)} - ${dateStr}`, 'ATTENDANCE');
+        else saveState();
       }
-      closeCellModal();
-      renderCalendarMatrix();
-      showToast('Đã xóa dữ liệu ngày!', 'info');
+      closeCellModal(); renderCalendarMatrix(); showToast('Đã xóa dữ liệu ngày!', 'info');
     }
+
     function renderPayroll() {
       document.getElementById('payroll-month-label').textContent = formatMonthVN(currentMonth);
       document.getElementById('payroll-std-label').textContent = state.settings.standardDays;
       document.getElementById('payroll-ot-label').textContent = state.settings.otRate;
-      const closed=getClosedPeriod();
-      document.getElementById('period-status').textContent=closed ? 'ĐÃ CHỐT • '+formatDateTimeVN(closed.closedAt) : 'CHƯA CHỐT • Bảng lương tạm tính';
-      document.getElementById('close-period-btn').classList.toggle('hidden',!!closed);
-      document.getElementById('reopen-period-btn').classList.toggle('hidden',!closed);
-      const activeEmps=periodEmployees();
-      const incomplete=closed ? [] : activeEmps.filter(e=>calculateEmployeePayroll(e,currentMonth).incomplete);
-      document.getElementById('period-warning').textContent=closed ? 'Dữ liệu đã chốt được lưu trong bản chụp riêng, không tính lại theo cấu hình mới.' : incomplete.length ? incomplete.length+' nhân viên còn thiếu ngày chấm công. Không thể chốt. Hãy rà soát lịch tháng (không tính Chủ nhật theo lịch mặc định).' : 'Đủ bản ghi ngày làm việc theo lịch mặc định (Thứ 2 đến Thứ 7). Hãy kiểm tra lại trước khi chốt.';
-      const tbody = document.getElementById('payroll-tbody');
-      const tfoot = document.getElementById('payroll-tfoot');
-      if (activeEmps.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="10" class="px-5 py-10 text-center text-slate-400">Chưa có nhân viên.</td></tr>`;
-        tfoot.innerHTML = '';
-        return;
-      }
+      const closed = getClosedPeriod();
+      document.getElementById('period-status').textContent = closed ? 'ĐÃ CHỐT • ' + formatDateTimeVN(closed.closedAt) : 'CHƯA CHỐT • Bảng lương tạm tính';
+      document.getElementById('close-period-btn').classList.toggle('hidden', !!closed);
+      document.getElementById('reopen-period-btn').classList.toggle('hidden', !closed);
+      const activeEmps = periodEmployees();
+      const incomplete = closed ? [] : activeEmps.filter(e => calculateEmployeePayroll(e, currentMonth).incomplete);
+      document.getElementById('period-warning').textContent = closed ? 'Dữ liệu đã chốt được lưu trong bản chụp riêng, không tính lại theo cấu hình mới.' : incomplete.length ? incomplete.length + ' nhân viên còn thiếu ngày chấm công. Không thể chốt. Hãy rà soát lịch tháng (không tính Chủ nhật theo lịch mặc định).' : 'Đủ bản ghi ngày làm việc theo lịch mặc định (Thứ 2 đến Thứ 7). Hãy kiểm tra lại trước khi chốt.';
+      const tbody = document.getElementById('payroll-tbody'), tfoot = document.getElementById('payroll-tfoot');
+      if (!activeEmps.length) { tbody.innerHTML = `<tr><td colspan="10" class="px-5 py-10 text-center text-slate-400">Chưa có nhân viên.</td></tr>`; tfoot.innerHTML = ''; return; }
       let sumBasic = 0, sumAllow = 0, sumDed = 0, sumOTPay = 0, sumNet = 0;
       tbody.innerHTML = activeEmps.map(emp => {
         const p = periodPayroll(emp);
         sumBasic += emp.salary; sumAllow += (emp.allowance || 0); sumDed += p.leaveDeduction; sumOTPay += p.otPay; sumNet += p.netSalary;
-        return `
-          <tr class="hover:bg-slate-50/80">
-            <td class="px-4 py-3.5 whitespace-nowrap"><div class="font-semibold text-slate-800">${safeText(emp.name)}</div><div class="text-[11px] text-slate-400">${safeText(emp.code)}</div></td>
-            <td class="px-3 py-3.5 text-right whitespace-nowrap">${formatVND(emp.salary)}</td>
-            <td class="px-3 py-3.5 text-right whitespace-nowrap text-slate-600">${formatVND(emp.allowance)}</td>
-            <td class="px-3 py-3.5 text-center font-semibold">${p.workDays}${p.incomplete ? `<span class="block text-[10px] text-amber-700">Thiếu ${p.missingDates.length} ngày</span>` : ""}</td>
-            <td class="px-3 py-3.5 text-center">${p.excessLeaveDays > 0 ? `<span class="px-2 py-0.5 rounded-full text-xs font-bold bg-rose-50 text-rose-700">${p.excessLeaveDays}</span>` : '0'}</td>
-            <td class="px-3 py-3.5 text-right whitespace-nowrap ${p.leaveDeduction > 0 ? 'text-rose-600 font-semibold' : 'text-slate-400'}">${p.leaveDeduction > 0 ? '-' + formatVND(p.leaveDeduction) : '0'}</td>
-            <td class="px-3 py-3.5 text-center text-purple-600 font-medium">${p.otHours}</td>
-            <td class="px-3 py-3.5 text-right whitespace-nowrap ${p.otPay > 0 ? 'text-purple-700 font-semibold' : 'text-slate-400'}">${p.otPay > 0 ? '+' + formatVND(p.otPay) : '0'}</td>
-            <td class="px-4 py-3.5 text-right whitespace-nowrap font-extrabold text-emerald-700">${formatVND(p.netSalary)}</td>
-            <td class="px-4 py-3.5 text-center">
-              <button onclick="openPayslipModal('${emp.id}')" class="px-2.5 py-1.5 rounded-lg bg-brand-50 hover:bg-brand-100 text-brand-700 text-xs font-semibold"><i class="fa-solid fa-receipt mr-1"></i>Xem</button>
-            </td>
-          </tr>`;
+        return `<tr class="hover:bg-slate-50/80"><td class="px-4 py-3.5 whitespace-nowrap"><div class="font-semibold text-slate-800">${safeText(emp.name)}</div><div class="text-[11px] text-slate-400">${safeText(emp.code)}</div></td><td class="px-3 py-3.5 text-right whitespace-nowrap">${formatVND(emp.salary)}</td><td class="px-3 py-3.5 text-right whitespace-nowrap text-slate-600">${formatVND(emp.allowance)}</td><td class="px-3 py-3.5 text-center font-semibold">${p.workDays}${p.incomplete ? `<span class="block text-[10px] text-amber-700">Thiếu ${p.missingDates.length} ngày</span>` : ''}</td><td class="px-3 py-3.5 text-center">${p.excessLeaveDays > 0 ? `<span class="px-2 py-0.5 rounded-full text-xs font-bold bg-rose-50 text-rose-700">${p.excessLeaveDays}</span>` : '0'}</td><td class="px-3 py-3.5 text-right whitespace-nowrap ${p.leaveDeduction > 0 ? 'text-rose-600 font-semibold' : 'text-slate-400'}">${p.leaveDeduction > 0 ? '-' + formatVND(p.leaveDeduction) : '0'}</td><td class="px-3 py-3.5 text-center text-purple-600 font-medium">${p.otHours}</td><td class="px-3 py-3.5 text-right whitespace-nowrap ${p.otPay > 0 ? 'text-purple-700 font-semibold' : 'text-slate-400'}">${p.otPay > 0 ? '+' + formatVND(p.otPay) : '0'}</td><td class="px-4 py-3.5 text-right whitespace-nowrap font-extrabold text-emerald-700">${formatVND(p.netSalary)}</td><td class="px-4 py-3.5 text-center"><button onclick="openPayslipModal('${emp.id}')" class="px-2.5 py-1.5 rounded-lg bg-brand-50 hover:bg-brand-100 text-brand-700 text-xs font-semibold"><i class="fa-solid fa-receipt mr-1"></i>Xem</button></td></tr>`;
       }).join('');
-      tfoot.innerHTML = `
-        <tr>
-          <td class="px-4 py-3.5">TỔNG (${activeEmps.length} NV)</td>
-          <td class="px-3 py-3.5 text-right">${formatVND(sumBasic)}</td>
-          <td class="px-3 py-3.5 text-right">${formatVND(sumAllow)}</td>
-          <td colspan="2"></td>
-          <td class="px-3 py-3.5 text-right text-rose-600">-${formatVND(sumDed)}</td>
-          <td></td>
-          <td class="px-3 py-3.5 text-right text-purple-700">+${formatVND(sumOTPay)}</td>
-          <td class="px-4 py-3.5 text-right text-emerald-700 text-base">${formatVND(sumNet)}</td>
-          <td></td>
-        </tr>`;
+      tfoot.innerHTML = `<tr><td class="px-4 py-3.5">TỔNG (${activeEmps.length} NV)</td><td class="px-3 py-3.5 text-right">${formatVND(sumBasic)}</td><td class="px-3 py-3.5 text-right">${formatVND(sumAllow)}</td><td colspan="2"></td><td class="px-3 py-3.5 text-right text-rose-600">-${formatVND(sumDed)}</td><td></td><td class="px-3 py-3.5 text-right text-purple-700">+${formatVND(sumOTPay)}</td><td class="px-4 py-3.5 text-right text-emerald-700 text-base">${formatVND(sumNet)}</td><td></td></tr>`;
     }
-
     function openPayslipModal(empId) {
-      const emp = periodEmployees().find(e => e.id === empId);
-      if (!emp) return;
+      const emp = periodEmployees().find(e => e.id === empId); if (!emp) return;
       const p = periodPayroll(emp);
       document.getElementById('ps-period').textContent = `Kỳ lương: Tháng ${formatMonthVN(currentMonth)} ${getClosedPeriod() ? '(ĐÃ CHỐT)' : '(TẠM TÍNH)'}`;
-      document.getElementById('ps-code').textContent = emp.code;
-      document.getElementById('ps-name').textContent = emp.name;
-      document.getElementById('ps-role').textContent = emp.role;
-      document.getElementById('ps-config').textContent = `${state.settings.standardDays} ngày / ${state.settings.otRate}x`;
-      document.getElementById('ps-attendance-body').innerHTML = `
-        <tr><td class="py-1.5 text-slate-500">Ngày công thực tế</td><td class="py-1.5 text-right font-semibold">${p.workDays} ngày</td></tr>
-        <tr><td class="py-1.5 text-slate-500">Định mức phép</td><td class="py-1.5 text-right font-semibold">${emp.leaveQuota} ngày</td></tr>
-        <tr><td class="py-1.5 text-slate-500">Nghỉ phép đã dùng</td><td class="py-1.5 text-right font-semibold text-blue-600">${p.paidLeaveDays} ngày</td></tr>
-        <tr><td class="py-1.5 text-slate-500">Nghỉ không phép</td><td class="py-1.5 text-right font-semibold text-rose-600">${p.unpaidLeaveDays} ngày</td></tr>
-        <tr><td class="py-1.5 text-slate-500">Tổng vượt phép</td><td class="py-1.5 text-right font-bold text-rose-600">${p.excessLeaveDays} ngày</td></tr>
-        <tr><td class="py-1.5 text-slate-500">Tổng giờ OT</td><td class="py-1.5 text-right font-bold text-purple-600">${p.otHours} giờ</td></tr>`;
-      document.getElementById('ps-income-body').innerHTML = `
-        <tr><td class="py-1.5 text-slate-500">Lương cơ bản</td><td class="py-1.5 text-right font-semibold">${formatVND(emp.salary)}</td></tr>
-        <tr><td class="py-1.5 text-slate-500">Đơn giá ngày</td><td class="py-1.5 text-right text-slate-600">${formatVND(p.dailySalary)}</td></tr>
-        <tr><td class="py-1.5 text-slate-500">Phụ cấp</td><td class="py-1.5 text-right font-semibold">${formatVND(emp.allowance)}</td></tr>
-        <tr><td class="py-1.5 text-slate-500">Tiền OT</td><td class="py-1.5 text-right font-semibold text-purple-600">+${formatVND(p.otPay)}</td></tr>
-        <tr><td class="py-1.5 text-slate-500">Trừ vượt phép</td><td class="py-1.5 text-right font-semibold text-rose-600">-${formatVND(p.leaveDeduction)}</td></tr>`;
+      document.getElementById('ps-code').textContent = emp.code; document.getElementById('ps-name').textContent = emp.name;
+      document.getElementById('ps-role').textContent = emp.role; document.getElementById('ps-config').textContent = `${state.settings.standardDays} ngày / ${state.settings.otRate}x`;
+      document.getElementById('ps-attendance-body').innerHTML = `<tr><td class="py-1.5 text-slate-500">Ngày công thực tế</td><td class="py-1.5 text-right font-semibold">${p.workDays} ngày</td></tr><tr><td class="py-1.5 text-slate-500">Định mức phép</td><td class="py-1.5 text-right font-semibold">${emp.leaveQuota} ngày</td></tr><tr><td class="py-1.5 text-slate-500">Nghỉ phép đã dùng</td><td class="py-1.5 text-right font-semibold text-blue-600">${p.paidLeaveDays} ngày</td></tr><tr><td class="py-1.5 text-slate-500">Nghỉ không phép</td><td class="py-1.5 text-right font-semibold text-rose-600">${p.unpaidLeaveDays} ngày</td></tr><tr><td class="py-1.5 text-slate-500">Tổng vượt phép</td><td class="py-1.5 text-right font-bold text-rose-600">${p.excessLeaveDays} ngày</td></tr><tr><td class="py-1.5 text-slate-500">Tổng giờ OT</td><td class="py-1.5 text-right font-bold text-purple-600">${p.otHours} giờ</td></tr>`;
+      document.getElementById('ps-income-body').innerHTML = `<tr><td class="py-1.5 text-slate-500">Lương cơ bản</td><td class="py-1.5 text-right font-semibold">${formatVND(emp.salary)}</td></tr><tr><td class="py-1.5 text-slate-500">Đơn giá ngày</td><td class="py-1.5 text-right text-slate-600">${formatVND(p.dailySalary)}</td></tr><tr><td class="py-1.5 text-slate-500">Phụ cấp</td><td class="py-1.5 text-right font-semibold">${formatVND(emp.allowance)}</td></tr><tr><td class="py-1.5 text-slate-500">Tiền OT</td><td class="py-1.5 text-right font-semibold text-purple-600">+${formatVND(p.otPay)}</td></tr><tr><td class="py-1.5 text-slate-500">Trừ vượt phép</td><td class="py-1.5 text-right font-semibold text-rose-600">-${formatVND(p.leaveDeduction)}</td></tr>`;
       document.getElementById('ps-net-salary').textContent = formatVND(p.netSalary);
-      const modal = document.getElementById('payslip-modal');
-      modal.classList.remove('hidden'); modal.classList.add('flex');
+      const modal = document.getElementById('payslip-modal'); modal.classList.remove('hidden'); modal.classList.add('flex');
     }
-    function closePayslipModal() {
-      document.getElementById('payslip-modal').classList.add('hidden');
-      document.getElementById('payslip-modal').classList.remove('flex');
-    }
+    function closePayslipModal() { const modal = document.getElementById('payslip-modal'); modal.classList.add('hidden'); modal.classList.remove('flex'); }
 
     function downloadCSV(filename, rows) {
       const csvContent = rows.map(row => row.map(cell => `"${String(cell ?? '').replace(/^[=+@\-\t\r]/, m => '\'' + m).replace(/"/g, '""')}"`).join(',')).join('\r\n');
       const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url; a.download = filename; a.click();
-      URL.revokeObjectURL(url);
-      showToast(`Đã xuất ${filename}!`);
+      const url = URL.createObjectURL(blob), a = document.createElement('a');
+      a.href = url; a.download = filename; a.click(); URL.revokeObjectURL(url); showToast(`Đã xuất ${filename}!`);
     }
     function exportPayrollCSV() {
-      const activeEmps = periodEmployees();
-      const header = ['Mã NV', 'Họ và tên', 'Chức vụ', 'Lương CB', 'Phụ cấp', 'Công thực tế', 'Nghỉ phép', 'Vượt phép', 'Tiền trừ', 'Giờ OT', 'Tiền OT', 'Thực lĩnh'];
-      const rows = [header];
-      activeEmps.forEach(emp => {
-        const p = periodPayroll(emp);
-        rows.push([emp.code, emp.name, emp.role, emp.salary, emp.allowance || 0, p.workDays, p.paidLeaveDays, p.excessLeaveDays, Math.round(p.leaveDeduction), p.otHours, Math.round(p.otPay), Math.round(p.netSalary)]);
-      });
+      const rows = [['Mã NV', 'Họ và tên', 'Chức vụ', 'Lương CB', 'Phụ cấp', 'Công thực tế', 'Nghỉ phép', 'Vượt phép', 'Tiền trừ', 'Giờ OT', 'Tiền OT', 'Thực lĩnh']];
+      periodEmployees().forEach(emp => { const p = periodPayroll(emp); rows.push([emp.code, emp.name, emp.role, emp.salary, emp.allowance || 0, p.workDays, p.paidLeaveDays, p.excessLeaveDays, Math.round(p.leaveDeduction), p.otHours, Math.round(p.otPay), Math.round(p.netSalary)]); });
       downloadCSV(`Bang_Luong_3P_${currentMonth}.csv`, rows);
     }
     function exportAttendanceCSV() {
-      const daysInMonth = getDaysInMonth(currentMonth);
-      const activeEmps = state.employees.filter(e => e.status === 'active');
-      const header = ['Mã NV', 'Họ và tên'];
-      for (let d = 1; d <= daysInMonth; d++) header.push(`Ngày ${d}`);
-      header.push('Tổng công', 'Tổng OT');
+      const daysInMonth = getDaysInMonth(currentMonth), header = ['Mã NV', 'Họ và tên'];
+      for (let d = 1; d <= daysInMonth; d++) header.push(`Ngày ${d}`); header.push('Tổng công', 'Tổng OT');
       const rows = [header];
-      activeEmps.forEach(emp => {
-        const p = calculateEmployeePayroll(emp, currentMonth);
-        const row = [emp.code, emp.name];
+      state.employees.filter(e => e.status === 'active').forEach(emp => {
+        const p = calculateEmployeePayroll(emp, currentMonth), row = [emp.code, emp.name];
         for (let d = 1; d <= daysInMonth; d++) {
-          const dateStr = `${currentMonth}-${String(d).padStart(2, '0')}`;
-          const rec = state.attendance[emp.id] && state.attendance[emp.id][dateStr];
-          if (!rec) row.push('');
-          else if (rec.status === 'present') row.push(rec.ot > 0 ? `1 (OT:${rec.ot}h)` : '1');
-          else if (rec.status === 'half') row.push('0.5');
-          else if (rec.status === 'paid_leave') row.push('P');
-          else if (rec.status === 'unpaid_leave') row.push('KP');
-          else row.push('');
+          const rec = state.attendance[emp.id] && state.attendance[emp.id][`${currentMonth}-${String(d).padStart(2, '0')}`];
+          row.push(!rec ? '' : rec.status === 'present' ? (rec.ot > 0 ? `1 (OT:${rec.ot}h)` : '1') : rec.status === 'half' ? '0.5' : rec.status === 'paid_leave' ? 'P' : rec.status === 'unpaid_leave' ? 'KP' : '');
         }
-        row.push(p.workDays, p.otHours);
-        rows.push(row);
+        row.push(p.workDays, p.otHours); rows.push(row);
       });
       downloadCSV(`Bang_Cham_Cong_3P_${currentMonth}.csv`, rows);
     }
 
     // =================== GOOGLE DRIVE SYNC ===================
-    const GDRIVE_CLIENT_ID_KEY = 'hrpay_3p_gdrive_client_id';
-    const GDRIVE_FILE_ID_KEY   = 'hrpay_3p_gdrive_file_id';
-    const GDRIVE_AUTO_SYNC_KEY = 'hrpay_3p_gdrive_auto_sync';
-    const DRIVE_FILE_NAME      = '3P_HRPay_Vault_encrypted.json';
-    const DRIVE_SCOPE          = 'https://www.googleapis.com/auth/drive.file';
+    const GDRIVE_CLIENT_ID_KEY = 'hrpay_3p_gdrive_client_id', GDRIVE_FILE_ID_KEY = 'hrpay_3p_gdrive_file_id', GDRIVE_AUTO_SYNC_KEY = 'hrpay_3p_gdrive_auto_sync';
+    const DRIVE_FILE_NAME = '3P_HRPay_Vault_encrypted.json', DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+    let tokenClient = null, accessToken = null, driveFileId = localStorage.getItem(GDRIVE_FILE_ID_KEY) || null, gdriveConnected = false, autoSyncEnabled = localStorage.getItem(GDRIVE_AUTO_SYNC_KEY) === '1';
 
-    let tokenClient = null;
-    let accessToken = null;
-    let driveFileId = localStorage.getItem(GDRIVE_FILE_ID_KEY) || null;
-    let gdriveConnected = false;
-    let autoSyncEnabled = localStorage.getItem(GDRIVE_AUTO_SYNC_KEY) === '1';
-
-    function saveGDriveClientId() {
-      const id = (document.getElementById('gdrive-client-id')?.value || '').trim();
-      if (id) localStorage.setItem(GDRIVE_CLIENT_ID_KEY, id);
-      else localStorage.removeItem(GDRIVE_CLIENT_ID_KEY);
-    }
-
-    function loadGDriveClientId() {
-      const el = document.getElementById('gdrive-client-id');
-      if (el) el.value = localStorage.getItem(GDRIVE_CLIENT_ID_KEY) || '';
-    }
-
+    function saveGDriveClientId() { const id = (document.getElementById('gdrive-client-id')?.value || '').trim(); if (id) localStorage.setItem(GDRIVE_CLIENT_ID_KEY, id); else localStorage.removeItem(GDRIVE_CLIENT_ID_KEY); }
+    function loadGDriveClientId() { const el = document.getElementById('gdrive-client-id'); if (el) el.value = localStorage.getItem(GDRIVE_CLIENT_ID_KEY) || ''; }
     function updateGDriveUI() {
-      const status = document.getElementById('gdrive-status');
-      const connectBtn = document.getElementById('gdrive-connect-btn');
-      const disconnectBtn = document.getElementById('gdrive-disconnect-btn');
-      const uploadBtn = document.getElementById('gdrive-upload-btn');
-      const downloadBtn = document.getElementById('gdrive-download-btn');
-      const info = document.getElementById('gdrive-info');
-      const autoChk = document.getElementById('gdrive-auto-sync');
-
+      const status = document.getElementById('gdrive-status'), connectBtn = document.getElementById('gdrive-connect-btn'), disconnectBtn = document.getElementById('gdrive-disconnect-btn'), uploadBtn = document.getElementById('gdrive-upload-btn'), downloadBtn = document.getElementById('gdrive-download-btn'), info = document.getElementById('gdrive-info'), autoChk = document.getElementById('gdrive-auto-sync');
       if (autoChk) autoChk.checked = autoSyncEnabled;
-
       if (gdriveConnected && accessToken) {
-        if (status) {
-          status.textContent = 'Đã kết nối';
-          status.className = 'text-[10px] px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold';
-        }
-        if (connectBtn) connectBtn.classList.add('hidden');
-        if (disconnectBtn) disconnectBtn.classList.remove('hidden');
-        if (uploadBtn) uploadBtn.disabled = false;
-        if (downloadBtn) downloadBtn.disabled = false;
-        if (info) info.textContent = driveFileId
-          ? `File trên Drive: ${DRIVE_FILE_NAME} (ID: ${driveFileId.slice(0,12)}…)`
-          : 'Đã đăng nhập. Chưa có file vault trên Drive — bấm “Đẩy lên Drive” để tạo.';
+        if (status) { status.textContent = 'Đã kết nối'; status.className = 'text-[10px] px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold'; }
+        connectBtn?.classList.add('hidden'); disconnectBtn?.classList.remove('hidden');
+        if (uploadBtn) uploadBtn.disabled = false; if (downloadBtn) downloadBtn.disabled = false;
+        if (info) info.textContent = driveFileId ? `File trên Drive: ${DRIVE_FILE_NAME} (ID: ${driveFileId.slice(0, 12)}…)` : 'Đã đăng nhập. Chưa có file vault trên Drive — bấm “Đẩy lên Drive” để tạo.';
       } else {
-        if (status) {
-          status.textContent = 'Chưa kết nối';
-          status.className = 'text-[10px] px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 border border-slate-200 font-semibold';
-        }
-        if (connectBtn) connectBtn.classList.remove('hidden');
-        if (disconnectBtn) disconnectBtn.classList.add('hidden');
-        if (uploadBtn) uploadBtn.disabled = true;
-        if (downloadBtn) downloadBtn.disabled = true;
+        if (status) { status.textContent = 'Chưa kết nối'; status.className = 'text-[10px] px-2.5 py-1 rounded-full bg-slate-100 text-slate-600 border border-slate-200 font-semibold'; }
+        connectBtn?.classList.remove('hidden'); disconnectBtn?.classList.add('hidden');
+        if (uploadBtn) uploadBtn.disabled = true; if (downloadBtn) downloadBtn.disabled = true;
         if (info) info.textContent = '';
       }
     }
-
-    function toggleAutoSync() {
-      autoSyncEnabled = !!document.getElementById('gdrive-auto-sync')?.checked;
-      localStorage.setItem(GDRIVE_AUTO_SYNC_KEY, autoSyncEnabled ? '1' : '0');
-      showToast(autoSyncEnabled ? 'Đã bật tự động đồng bộ lên Drive.' : 'Đã tắt tự động đồng bộ.', 'info');
-    }
-
+    function toggleAutoSync() { autoSyncEnabled = !!document.getElementById('gdrive-auto-sync')?.checked; localStorage.setItem(GDRIVE_AUTO_SYNC_KEY, autoSyncEnabled ? '1' : '0'); showToast(autoSyncEnabled ? 'Đã bật tự động đồng bộ lên Drive.' : 'Đã tắt tự động đồng bộ.', 'info'); }
     function initGoogleIdentity() {
       const clientId = (document.getElementById('gdrive-client-id')?.value || localStorage.getItem(GDRIVE_CLIENT_ID_KEY) || '').trim();
-      if (!clientId) {
-        showToast('Vui lòng nhập Google Client ID trước.', 'error');
-        return false;
-      }
-      if (typeof google === 'undefined' || !google.accounts) {
-        showToast('Thư viện Google chưa tải xong. Thử lại sau vài giây.', 'error');
-        return false;
-      }
+      if (!clientId) { showToast('Vui lòng nhập Google Client ID trước.', 'error'); return false; }
+      if (typeof google === 'undefined' || !google.accounts) { showToast('Thư viện Google chưa tải xong. Thử lại sau vài giây.', 'error'); return false; }
       tokenClient = google.accounts.oauth2.initTokenClient({
-        client_id: clientId,
-        scope: DRIVE_SCOPE,
-        callback: (resp) => {
-          if (resp.error) {
-            showToast('Đăng nhập Google thất bại: ' + (resp.error_description || resp.error), 'error');
-            return;
-          }
-          accessToken = resp.access_token;
-          gdriveConnected = true;
-          updateGDriveUI();
-          findOrCreateDriveFile().then(() => {
-            showToast('Đã kết nối Google Drive!');
-            logAction('Kết nối Google Drive', 'Đăng nhập thành công', 'BACKUP');
-          }).catch(e => showToast('Lỗi tìm file: ' + e.message, 'error'));
+        client_id: clientId, scope: DRIVE_SCOPE,
+        callback: resp => {
+          if (resp.error) { showToast('Đăng nhập Google thất bại: ' + (resp.error_description || resp.error), 'error'); return; }
+          accessToken = resp.access_token; gdriveConnected = true; updateGDriveUI();
+          findOrCreateDriveFile().then(() => { showToast('Đã kết nối Google Drive!'); logAction('Kết nối Google Drive', 'Đăng nhập thành công', 'BACKUP'); }).catch(e => showToast('Lỗi tìm file: ' + e.message, 'error'));
         }
       });
       return true;
     }
-
-    function connectGoogleDrive() {
-      if (!initGoogleIdentity()) return;
-      // Request token (popup)
-      tokenClient.requestAccessToken({ prompt: accessToken ? '' : 'consent' });
-    }
-
-    function disconnectGoogleDrive() {
-      if (accessToken && typeof google !== 'undefined') {
-        try { google.accounts.oauth2.revoke(accessToken); } catch (e) {}
-      }
-      accessToken = null;
-      gdriveConnected = false;
-      updateGDriveUI();
-      showToast('Đã ngắt kết nối Google Drive.', 'info');
-    }
-
+    function connectGoogleDrive() { if (initGoogleIdentity()) tokenClient.requestAccessToken({ prompt: accessToken ? '' : 'consent' }); }
+    function disconnectGoogleDrive() { if (accessToken && typeof google !== 'undefined') try { google.accounts.oauth2.revoke(accessToken); } catch (e) {} accessToken = null; gdriveConnected = false; updateGDriveUI(); showToast('Đã ngắt kết nối Google Drive.', 'info'); }
     async function driveFetch(url, options = {}) {
       if (!accessToken) throw new Error('Chưa đăng nhập Google');
-      const res = await fetch(url, {
-        ...options,
-        headers: {
-          ...(options.headers || {}),
-          'Authorization': 'Bearer ' + accessToken
-        }
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err.error?.message || res.statusText || 'Drive API error');
-      }
+      const res = await fetch(url, { ...options, headers: { ...(options.headers || {}), Authorization: 'Bearer ' + accessToken } });
+      if (!res.ok) { const err = await res.json().catch(() => ({})); throw new Error(err.error?.message || res.statusText || 'Drive API error'); }
       return res;
     }
-
     async function findOrCreateDriveFile() {
-      // Search for existing file by name
       const q = encodeURIComponent(`name='${DRIVE_FILE_NAME}' and trashed=false`);
-      const listRes = await driveFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,modifiedTime)&spaces=drive`);
-      const list = await listRes.json();
-      if (list.files && list.files.length > 0) {
-        driveFileId = list.files[0].id;
-        localStorage.setItem(GDRIVE_FILE_ID_KEY, driveFileId);
-        updateGDriveUI();
-        return driveFileId;
-      }
-      // Create empty placeholder (will be overwritten on first upload)
-      const meta = { name: DRIVE_FILE_NAME, mimeType: 'application/json' };
-      const createRes = await driveFetch('https://www.googleapis.com/drive/v3/files?fields=id,name', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(meta)
-      });
-      const created = await createRes.json();
-      driveFileId = created.id;
-      localStorage.setItem(GDRIVE_FILE_ID_KEY, driveFileId);
-      updateGDriveUI();
-      return driveFileId;
+      const list = await (await driveFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,modifiedTime)&spaces=drive`)).json();
+      if (list.files?.length) { driveFileId = list.files[0].id; localStorage.setItem(GDRIVE_FILE_ID_KEY, driveFileId); updateGDriveUI(); return driveFileId; }
+      const created = await (await driveFetch('https://www.googleapis.com/drive/v3/files?fields=id,name', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: DRIVE_FILE_NAME, mimeType: 'application/json' }) })).json();
+      driveFileId = created.id; localStorage.setItem(GDRIVE_FILE_ID_KEY, driveFileId); updateGDriveUI(); return driveFileId;
     }
-
     async function uploadEncryptedToDrive(rawEncryptedString) {
       if (!driveFileId) await findOrCreateDriveFile();
       const boundary = '-------314159265358979323846';
-      const delimiter = '\r\n--' + boundary + '\r\n';
-      const closeDelim = '\r\n--' + boundary + '--';
-      const metadata = { name: DRIVE_FILE_NAME, mimeType: 'application/json' };
-      const body =
-        delimiter +
-        'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-        JSON.stringify(metadata) +
-        delimiter +
-        'Content-Type: application/json\r\n\r\n' +
-        rawEncryptedString +
-        closeDelim;
-
-      const res = await driveFetch(
-        `https://www.googleapis.com/upload/drive/v3/files/${driveFileId}?uploadType=multipart&fields=id,name,modifiedTime`,
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'multipart/related; boundary=' + boundary },
-          body: body
-        }
-      );
-      return await res.json();
+      const body = `\r\n--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name: DRIVE_FILE_NAME, mimeType: 'application/json' })}\r\n--${boundary}\r\nContent-Type: application/json\r\n\r\n${rawEncryptedString}\r\n--${boundary}--`;
+      return await (await driveFetch(`https://www.googleapis.com/upload/drive/v3/files/${driveFileId}?uploadType=multipart&fields=id,name,modifiedTime`, { method: 'PATCH', headers: { 'Content-Type': 'multipart/related; boundary=' + boundary }, body })).json();
     }
-
-    async function downloadEncryptedFromDrive() {
-      if (!driveFileId) await findOrCreateDriveFile();
-      const res = await driveFetch(`https://www.googleapis.com/drive/v3/files/${driveFileId}?alt=media`);
-      return await res.text();
-    }
-
+    async function downloadEncryptedFromDrive() { if (!driveFileId) await findOrCreateDriveFile(); return await (await driveFetch(`https://www.googleapis.com/drive/v3/files/${driveFileId}?alt=media`)).text(); }
     async function syncToGoogleDrive() {
-      if (!unlocked || !vaultKey) {
-        showToast('Cần mở khóa dữ liệu trước khi đẩy lên Drive.', 'error');
-        return;
-      }
-      if (!accessToken) {
-        showToast('Chưa kết nối Google Drive.', 'error');
-        return;
-      }
+      if (!unlocked || !vaultKey) { showToast('Cần mở khóa dữ liệu trước khi đẩy lên Drive.', 'error'); return; }
+      if (!accessToken) { showToast('Chưa kết nối Google Drive.', 'error'); return; }
       try {
-        showToast('Đang mã hóa và đẩy lên Drive…', 'info');
+        setSaveStatus('Đang đồng bộ Drive...', 'saving');
         await flushVault();
-        const raw = localStorage.getItem(VAULT_KEY);
-        if (!raw) throw new Error('Chưa có dữ liệu mã hóa');
+        const raw = localStorage.getItem(VAULT_KEY); if (!raw) throw new Error('Chưa có dữ liệu mã hóa');
         await uploadEncryptedToDrive(raw);
+        lastSyncAt = new Date();
+        setSaveStatus(`Drive ${formatTimeShort(lastSyncAt)}`, 'sync');
         logAction('Đẩy lên Google Drive', DRIVE_FILE_NAME, 'BACKUP');
-        showToast('Đã đồng bộ lên Google Drive!');
-        updateGDriveUI();
-      } catch (e) {
-        console.error(e);
-        showToast('Lỗi đẩy lên Drive: ' + e.message, 'error');
-      }
+        showToast('Đã đồng bộ lên Google Drive!'); updateGDriveUI();
+      } catch (e) { console.error(e); setSaveStatus('Lỗi đồng bộ Drive', 'error'); showToast('Lỗi đẩy lên Drive: ' + e.message, 'error'); }
     }
-
     async function syncFromGoogleDrive() {
-      if (!accessToken) {
-        showToast('Chưa kết nối Google Drive.', 'error');
-        return;
-      }
-      if (!unlocked || !vaultKey) {
-        showToast('Cần mở khóa dữ liệu trước (để dùng mật khẩu hiện tại giải mã file từ Drive).', 'error');
-        return;
-      }
+      if (!accessToken) { showToast('Chưa kết nối Google Drive.', 'error'); return; }
+      if (!unlocked || !vaultKey) { showToast('Cần mở khóa dữ liệu trước.', 'error'); return; }
       try {
         showToast('Đang tải từ Drive…', 'info');
-        const raw = await downloadEncryptedFromDrive();
-        const env = JSON.parse(raw);
+        const env = JSON.parse(await downloadEncryptedFromDrive());
         if (!isEnvelope(env) || env.iterations !== ITERATIONS) throw new Error('File trên Drive không đúng định dạng vault');
-
         let payload;
-        const sameSalt = vaultSalt && b64(vaultSalt) === env.salt;
-        if (sameSalt) {
-          // Dùng key hiện tại
-          const iv = unb64(env.iv);
-          const bytes = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, vaultKey, unb64(env.data));
+        if (vaultSalt && b64(vaultSalt) === env.salt) {
+          const bytes = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(env.iv) }, vaultKey, unb64(env.data));
           payload = JSON.parse(decoder.decode(bytes));
         } else {
-          // Salt khác → hỏi mật khẩu của file trên Drive
           const pass = prompt('Mật khẩu của file trên Drive khác với mật khẩu hiện tại.\nNhập mật khẩu dùng để mã hóa file trên Drive:');
           if (!pass) return;
           payload = await decryptEnvelope(env, pass);
-          // Cập nhật salt + key cho phiên hiện tại
-          vaultSalt = unb64(env.salt);
-          vaultKey = await deriveKey(pass, vaultSalt);
+          vaultSalt = unb64(env.salt); vaultKey = await deriveKey(pass, vaultSalt);
         }
-
         if (!validPayload(payload)) throw new Error('Nội dung giải mã không hợp lệ');
         if (!confirm('Thay thế toàn bộ dữ liệu hiện tại bằng bản từ Google Drive?')) return;
-
-        state = payload.state;
-        auditCache = payload.audit;
-        backupCache = payload.backups;
-        queueVaultSave();
-        await flushVault();
-        syncConfigInputs();
-        renderCurrentTab();
+        state = payload.state; auditCache = payload.audit; backupCache = Array.isArray(payload.backups) ? payload.backups : [];
+        await queueVaultSave({ immediate: true }); syncConfigInputs(); renderCurrentTab();
         logAction('Tải từ Google Drive', 'Đã khôi phục dữ liệu từ Drive', 'BACKUP');
         showToast('Đã tải và áp dụng dữ liệu từ Google Drive!');
-      } catch (e) {
-        console.error(e);
-        showToast('Lỗi tải từ Drive: ' + e.message, 'error');
-      }
+      } catch (e) { console.error(e); showToast('Lỗi tải từ Drive: ' + e.message, 'error'); }
     }
-
-    // Hook auto-sync into vault save
     function maybeAutoSyncToDrive() {
       if (autoSyncEnabled && gdriveConnected && accessToken && unlocked) {
         clearTimeout(window._gdriveAutoTimer);
-        window._gdriveAutoTimer = setTimeout(() => {
-          syncToGoogleDrive().catch(() => {});
-        }, 2500);
+        window._gdriveAutoTimer = setTimeout(() => { syncToGoogleDrive().catch(() => {}); }, 2500);
       }
     }
 
-    // Restore Client ID and update UI when history tab opens
-    const _origRenderCurrentTab = renderCurrentTab;
-    renderCurrentTab = function() {
-      _origRenderCurrentTab();
-      if (currentTab === 'history') {
-        loadGDriveClientId();
-        updateGDriveUI();
-      }
-    };
-
-    window.addEventListener('DOMContentLoaded', () => {
-      startVault();
-      loadGDriveClientId();
-      updateGDriveUI();
-    });
+    window.addEventListener('DOMContentLoaded', () => { startVault(); loadGDriveClientId(); updateGDriveUI(); });
   </script>
-</body>
+    </body>
 </html>
